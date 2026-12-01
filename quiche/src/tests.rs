@@ -811,6 +811,25 @@ fn session_1rtt_uses_new_peer_limits(#[values(false, true)] early_data: bool) {
     assert_eq!(sibling.client.is_in_early_data(), early_data);
 }
 
+#[test]
+fn chunk_limit_only_applies_to_application_streams() {
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    config.set_max_recv_buf_chunks(NonZeroUsize::new(1));
+    let mut pipe = test_utils::Pipe::with_server_config(&mut config).unwrap();
+    pipe.handshake().unwrap();
+    let app = &mut pipe.server.get_or_create_stream(0, false).unwrap().recv;
+    app.write(RangeBuf::from(b"a", 0, false)).unwrap();
+    assert_eq!(
+        app.write(RangeBuf::from(b"c", 2, false)),
+        Err(Error::FlowControl)
+    );
+    let crypto = &mut pipe.server.crypto_ctx[packet::Epoch::Initial]
+        .crypto_stream
+        .recv;
+    crypto.write(RangeBuf::from(b"a", 0, false)).unwrap();
+    assert_eq!(crypto.write(RangeBuf::from(b"c", 2, false)), Ok(()));
+}
+
 #[rstest]
 fn handshake_alpn_mismatch(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,

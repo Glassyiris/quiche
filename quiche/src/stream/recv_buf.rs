@@ -28,6 +28,7 @@ use std::cmp;
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 
 use std::time::Duration;
 use std::time::Instant;
@@ -41,6 +42,10 @@ use crate::flowcontrol;
 
 use crate::range_buf::RangeBuf;
 
+const COMPACT_CHUNK_SIZE: usize = 65_536;
+// A run of whole packets rarely ends at exactly 64 KiB.
+const RETAIN_CHUNK_THRESHOLD: usize = 49_152;
+
 /// Receive-side stream buffer.
 ///
 /// Stream data received by the peer is buffered in a list of data chunks
@@ -51,6 +56,7 @@ pub struct RecvBuf {
     /// Chunks of data received from the peer that have not yet been read by
     /// the application, ordered by offset.
     data: BTreeMap<u64, RangeBuf>,
+    pub(super) max_chunks: Option<NonZeroUsize>,
 
     /// The lowest data offset that has yet to be read by the application.
     off: u64,
@@ -195,17 +201,75 @@ impl RecvBuf {
                 }
             }
 
-            self.len = cmp::max(self.len, buf.max_off());
-
+            let end = buf.max_off();
             if !self.drain {
-                self.data.insert(buf.max_off(), buf);
-            } else {
-                // we are not storing any data, off == len
+                self.data.insert(end, buf);
+                if let Some(limit) = self.max_chunks {
+                    if self.data.len() > limit.get() {
+                        self.defragment();
+                        if self.data.len() > limit.get() {
+                            // One insertion exceeded the limit, so no pair
+                            // merged and the offending key is still intact.
+                            self.data.remove(&end);
+                            if new_fin {
+                                self.fin_off = None;
+                            }
+                            return Err(Error::FlowControl);
+                        }
+                    }
+                }
+            }
+            self.len = cmp::max(self.len, end);
+            if self.drain {
                 self.off = self.len;
             }
         }
 
         Ok(())
+    }
+
+    fn defragment(&mut self) {
+        let mut chunks = std::mem::take(&mut self.data).into_values().peekable();
+        // Reuse scratch only for actual merges. Isolated chunks, including a
+        // lone reset/FIN sentinel, keep their original allocation.
+        let mut merged = Vec::new();
+        self.data = std::iter::from_fn(|| {
+            let mut chunk = chunks.next()?;
+            let start = chunk.off();
+            let mut end = chunk.max_off();
+            if !chunk.is_empty() && chunk.len() < RETAIN_CHUNK_THRESHOLD {
+                while !chunk.fin() {
+                    let Some(next) = chunks.next_if(|n| {
+                        !n.is_empty() &&
+                            n.off() == end &&
+                            n.max_off() - start <= COMPACT_CHUNK_SIZE as u64
+                    }) else {
+                        break;
+                    };
+                    if merged.is_empty() {
+                        merged.extend_from_slice(&chunk);
+                    }
+                    merged.extend_from_slice(&next);
+                    end = next.max_off();
+                    chunk.fin = next.fin();
+                }
+                if !merged.is_empty() {
+                    chunk = RangeBuf::from(&merged, start, chunk.fin());
+                    merged.clear();
+                }
+            }
+            // Fold an adjacent empty FIN before yielding the preceding entry:
+            // both would have the same map key. Never fold across a gap.
+            if !chunk.is_empty() &&
+                chunks
+                    .next_if(|n| n.is_empty() && n.fin() && n.off() == end)
+                    .is_some()
+            {
+                chunk.fin = true;
+            }
+            Some((end, chunk))
+        })
+        .collect();
     }
 
     /// Reads contiguous data from the receive buffer.
@@ -483,6 +547,110 @@ mod tests {
     const DEFAULT_STREAM_WINDOW: u64 = 32 * 1024;
     use bytes::BufMut as _;
     use rstest::rstest;
+
+    fn limited_recv(limit: usize) -> RecvBuf {
+        RecvBuf {
+            max_chunks: NonZeroUsize::new(limit),
+            ..RecvBuf::new(u64::MAX, DEFAULT_STREAM_WINDOW, DEFAULT_STREAM_WINDOW)
+        }
+    }
+
+    #[rstest]
+    fn compact_boundary_fin(#[values(false, true)] fin_first: bool) {
+        let bytes: Vec<_> = (0..65_536).map(|n| (n % 251) as u8).collect();
+        let mut recv = limited_recv(1);
+        let fin = || RangeBuf::from(b"", bytes.len() as u64, true);
+        if fin_first {
+            recv.write(fin()).unwrap();
+            recv.defragment();
+            assert!(!recv.ready());
+        }
+        recv.write(RangeBuf::from(&bytes, 0, false)).unwrap();
+        if !fin_first {
+            recv.write(fin()).unwrap();
+        }
+        recv.defragment();
+        let mut out = vec![0; bytes.len()];
+        assert_eq!(recv.emit(&mut out), Ok((bytes.len(), true)));
+        assert_eq!(out, bytes);
+        assert_eq!(recv.emit(&mut out), Err(Error::Done));
+    }
+
+    #[test]
+    fn compact_after_partial_read() {
+        let mut recv = limited_recv(2);
+        recv.write(RangeBuf::from(b"abcd", 0, false)).unwrap();
+        let mut out = [0; 5];
+        assert_eq!(recv.emit(&mut out[..2]), Ok((2, false)));
+        recv.write(RangeBuf::from(b"ef", 4, false)).unwrap();
+        recv.write(RangeBuf::from(b"g", 6, true)).unwrap();
+        assert_eq!(recv.emit(&mut out), Ok((5, true)));
+        assert_eq!(&out, b"cdefg");
+    }
+
+    #[test]
+    fn compact_retains_large_chunks() {
+        const SIZE: usize = 32 * 1024 * 1024;
+        const LIMIT: usize = 1024;
+        let bytes: Vec<_> = (0..SIZE).map(|n| (n % 251) as u8).collect();
+        let mut recv = limited_recv(LIMIT);
+        let mut retained = Vec::new();
+        for (i, part) in bytes.chunks(1200).enumerate() {
+            let start = i * 1200;
+            recv.write(RangeBuf::from(
+                part,
+                start as u64,
+                start + part.len() == SIZE,
+            ))
+            .unwrap();
+            if i == LIMIT {
+                // Keep the backings live so allocator address reuse cannot
+                // disguise a copy. Include the not-quite-full tail block.
+                retained.extend(
+                    recv.data
+                        .values()
+                        .filter(|b| b.len() >= RETAIN_CHUNK_THRESHOLD)
+                        .cloned(),
+                );
+                assert!(!retained.is_empty());
+            }
+        }
+        for old in retained {
+            let (_, current) = recv.data.range((old.off() + 1)..).next().unwrap();
+            assert_eq!(
+                current.as_ptr(),
+                old.as_ptr(),
+                "re-copied offset {}",
+                old.off()
+            );
+        }
+        let mut out = vec![0; SIZE];
+        assert_eq!(recv.emit(&mut out), Ok((SIZE, true)));
+        assert_eq!(out.as_slice(), bytes.as_slice());
+    }
+
+    #[test]
+    fn compact_enforces_sparse_limit() {
+        let mut recv = limited_recv(1024);
+        for i in 0..1024 {
+            recv.write(RangeBuf::from(b"x", i * 2, false)).unwrap();
+        }
+        assert_eq!(
+            recv.write(RangeBuf::from(b"z", 2048, true)),
+            Err(Error::FlowControl)
+        );
+        // Filling a hole makes room for another chunk; the rejected FIN did
+        // not establish a final size.
+        recv.write(RangeBuf::from(b"y", 1, false)).unwrap();
+        recv.write(RangeBuf::from(b"z", 2049, true)).unwrap();
+        let mut out = [0; 3];
+        assert_eq!(recv.emit(&mut out), Ok((3, false)));
+        assert_eq!(&out, b"xyx");
+        recv.reset(42, 2050).unwrap();
+        recv.defragment();
+        assert_eq!(recv.emit(&mut out), Err(Error::StreamReset(42)));
+        assert_eq!(recv.emit(&mut out), Err(Error::Done));
+    }
 
     // Helper function for testing either buffer emit or discard.
     //

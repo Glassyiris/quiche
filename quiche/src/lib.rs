@@ -613,6 +613,7 @@ pub struct Config {
 
     max_connection_window: u64,
     max_stream_window: u64,
+    max_recv_buf_chunks: Option<NonZeroUsize>,
 
     max_amplification_factor: usize,
 
@@ -695,6 +696,7 @@ impl Config {
 
             max_connection_window: MAX_CONNECTION_WINDOW,
             max_stream_window: stream::MAX_STREAM_WINDOW,
+            max_recv_buf_chunks: None,
 
             max_amplification_factor: MAX_AMPLIFICATION_FACTOR,
 
@@ -1282,6 +1284,16 @@ impl Config {
     /// The default value is MAX_STREAM_WINDOW (16MBytes).
     pub fn set_max_stream_window(&mut self, v: u64) {
         self.max_stream_window = v;
+    }
+
+    /// Limits the number of buffered receive chunks per application stream.
+    ///
+    /// When an insertion exceeds the limit, adjacent unread chunks are
+    /// compacted. If the chunks still do not fit, receiving the stream data
+    /// fails with [`Error::FlowControl`]. TLS CRYPTO streams are unaffected.
+    /// The default is `None`, which disables the limit and compaction.
+    pub fn set_max_recv_buf_chunks(&mut self, v: Option<NonZeroUsize>) {
+        self.max_recv_buf_chunks = v;
     }
 
     /// Sets the initial stateless reset token.
@@ -2205,6 +2217,7 @@ impl<F: BufFactory> Connection<F> {
                 config.local_transport_params.initial_max_streams_bidi,
                 config.local_transport_params.initial_max_streams_uni,
                 config.max_stream_window,
+                config.max_recv_buf_chunks,
             ),
 
             odcid: None,

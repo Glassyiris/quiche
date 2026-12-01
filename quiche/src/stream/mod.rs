@@ -25,6 +25,7 @@
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use std::cmp;
+use std::num::NonZeroUsize;
 
 use std::sync::Arc;
 
@@ -225,6 +226,7 @@ pub struct StreamMap<F: BufFactory = DefaultBufFactory> {
 
     /// The maximum size of a stream window.
     max_stream_window: u64,
+    max_recv_buf_chunks: Option<NonZeroUsize>,
 
     /// Total number of bytes in send buffers across all streams.
     tx_buffered: usize,
@@ -233,6 +235,7 @@ pub struct StreamMap<F: BufFactory = DefaultBufFactory> {
 impl<F: BufFactory> StreamMap<F> {
     pub fn new(
         max_streams_bidi: u64, max_streams_uni: u64, max_stream_window: u64,
+        max_recv_buf_chunks: Option<NonZeroUsize>,
     ) -> Self {
         StreamMap {
             local_max_streams_bidi: max_streams_bidi,
@@ -244,6 +247,7 @@ impl<F: BufFactory> StreamMap<F> {
             initial_max_streams_uni: max_streams_uni,
 
             max_stream_window,
+            max_recv_buf_chunks,
 
             ..StreamMap::default()
         }
@@ -366,7 +370,7 @@ impl<F: BufFactory> StreamMap<F> {
                 };
 
                 let initial_window = max_rx_data;
-                let s = Stream::new(
+                let mut s = Stream::new(
                     id,
                     max_rx_data,
                     max_tx_data,
@@ -374,6 +378,7 @@ impl<F: BufFactory> StreamMap<F> {
                     initial_window,
                     self.max_stream_window,
                 );
+                s.recv.max_chunks = self.max_recv_buf_chunks;
 
                 let is_writable = s.is_writable();
 
@@ -1428,7 +1433,7 @@ mod tests {
         #[values(true, false)] local: bool,
     ) {
         let params = crate::TransportParams::default();
-        let mut streams = <StreamMap>::new(1, 1, DEFAULT_STREAM_WINDOW);
+        let mut streams = <StreamMap>::new(1, 1, DEFAULT_STREAM_WINDOW, None);
         streams.update_peer_max_streams_bidi(1);
         streams.update_peer_max_streams_uni(1);
 
@@ -2346,7 +2351,7 @@ mod tests {
         let local_tp = crate::TransportParams::default();
         let peer_tp = crate::TransportParams::default();
 
-        let mut streams = <StreamMap>::new(5, 5, 5);
+        let mut streams = <StreamMap>::new(5, 5, 5, None);
 
         let stream_id = 500;
         assert!(!is_local(stream_id, true), "stream id is peer initiated");
@@ -2367,7 +2372,7 @@ mod tests {
         let local_tp = crate::TransportParams::default();
         let peer_tp = crate::TransportParams::default();
 
-        let mut streams = <StreamMap>::new(5, 5, 5);
+        let mut streams = <StreamMap>::new(5, 5, 5, None);
 
         for stream_id in [8, 12, 4] {
             assert!(is_local(stream_id, false), "stream id is client initiated");
@@ -2384,7 +2389,7 @@ mod tests {
         let local_tp = crate::TransportParams::default();
         let peer_tp = crate::TransportParams::default();
 
-        let mut streams = <StreamMap>::new(3, 3, 3);
+        let mut streams = <StreamMap>::new(3, 3, 3, None);
 
         // Highest permitted
         let stream_id = 8;
@@ -2416,7 +2421,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut streams = StreamMap::new(100, 100, 100);
+        let mut streams = StreamMap::new(100, 100, 100, None);
 
         for id in [0, 4, 8, 12] {
             assert!(streams
@@ -2452,7 +2457,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut streams = StreamMap::new(100, 100, 100);
+        let mut streams = StreamMap::new(100, 100, 100, None);
 
         // Inserting same-urgency incremental streams in a "random" order yields
         // same order to start with.
@@ -2487,7 +2492,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut streams = <StreamMap>::new(100, 100, 100);
+        let mut streams = <StreamMap>::new(100, 100, 100, None);
 
         // Streams where the urgency descends (becomes more important). No
         // stream shares an urgency.
@@ -2590,7 +2595,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut streams = StreamMap::new(100, 100, 100);
+        let mut streams = StreamMap::new(100, 100, 100, None);
 
         // Streams that share some urgency level
         let input = vec![
@@ -2892,7 +2897,7 @@ mod tests {
         // This test verifies that StreamMap.tx_buffered stays in sync with
         // actual buffered data through a full lifecycle: write → emit →
         // retransmit → ack.
-        let mut streams = <StreamMap>::new(5, 5, 15);
+        let mut streams = <StreamMap>::new(5, 5, 15, None);
 
         // Create a stream using low-level StreamMap interface.
         let local_params = crate::TransportParams {
