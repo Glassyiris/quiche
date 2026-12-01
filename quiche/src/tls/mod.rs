@@ -164,10 +164,10 @@ impl Context {
         Ok(ctx)
     }
 
-    pub fn new_handshake(&mut self) -> Result<Handshake> {
+    pub fn new_handshake(&self) -> Result<Handshake> {
         unsafe {
             let ssl =
-                NonNull::new(SSL_new(self.as_mut_ptr())).ok_or(Error::TlsFail)?;
+                NonNull::new(SSL_new(self.0.as_ptr())).ok_or(Error::TlsFail)?;
 
             Ok(Handshake::new(ssl))
         }
@@ -460,11 +460,16 @@ impl Handshake {
 
     pub fn set_host_name(&mut self, name: &str) -> Result<()> {
         let cstr = ffi::CString::new(name).map_err(|_| Error::TlsFail)?;
+        let param = unsafe { SSL_get0_param(self.as_mut_ptr()) };
+        if name.parse::<std::net::IpAddr>().is_ok() {
+            return map_result(unsafe {
+                X509_VERIFY_PARAM_set1_ip_asc(param, cstr.as_ptr())
+            });
+        }
+
         let rc =
             unsafe { SSL_set_tlsext_host_name(self.as_mut_ptr(), cstr.as_ptr()) };
         self.map_result_ssl(rc)?;
-
-        let param = unsafe { SSL_get0_param(self.as_mut_ptr()) };
 
         map_result(unsafe {
             X509_VERIFY_PARAM_set1_host(param, cstr.as_ptr(), name.len())
@@ -585,6 +590,30 @@ impl Handshake {
             map_result_ptr(unsafe { SSL_get_current_cipher(self.as_ptr()) });
 
         get_cipher_from_ptr(cipher.ok()?).ok()
+    }
+
+    pub fn cipher_suite(&self) -> Option<u16> {
+        let cipher =
+            map_result_ptr(unsafe { SSL_get_current_cipher(self.as_ptr()) })
+                .ok()?;
+        Some(unsafe { SSL_CIPHER_get_protocol_id(cipher) })
+    }
+
+    pub fn export_keying_material(
+        &self, out: &mut [u8], label: &[u8], context: &[u8],
+    ) -> Result<()> {
+        map_result(unsafe {
+            SSL_export_keying_material(
+                self.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                label.as_ptr().cast(),
+                label.len(),
+                context.as_ptr(),
+                context.len(),
+                1,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -1181,6 +1210,11 @@ extern "C" {
     fn SSL_get_ex_data(ssl: *const SSL, idx: c_int) -> *mut c_void;
 
     fn SSL_get_current_cipher(ssl: *const SSL) -> *const SSL_CIPHER;
+    fn SSL_export_keying_material(
+        ssl: *const SSL, out: *mut u8, out_len: usize, label: *const c_char,
+        label_len: usize, context: *const u8, context_len: usize,
+        use_context: c_int,
+    ) -> c_int;
 
     fn SSL_set_session(ssl: *mut SSL, session: *mut SSL_SESSION) -> c_int;
 
@@ -1231,6 +1265,7 @@ extern "C" {
 
     // SSL_CIPHER
     fn SSL_CIPHER_get_id(cipher: *const SSL_CIPHER) -> c_uint;
+    fn SSL_CIPHER_get_protocol_id(cipher: *const SSL_CIPHER) -> u16;
 
     // SSL_SESSION
 
@@ -1239,6 +1274,9 @@ extern "C" {
     // X509_VERIFY_PARAM
     fn X509_VERIFY_PARAM_set1_host(
         param: *mut X509_VERIFY_PARAM, name: *const c_char, namelen: usize,
+    ) -> c_int;
+    fn X509_VERIFY_PARAM_set1_ip_asc(
+        param: *mut X509_VERIFY_PARAM, ipasc: *const c_char,
     ) -> c_int;
 
     // X509_STORE

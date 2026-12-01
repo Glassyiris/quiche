@@ -532,10 +532,10 @@ fn handshake_confirmation(
     let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
 
     assert!(!pipe.client.is_established());
-    assert!(!pipe.client.handshake_confirmed);
+    assert!(!pipe.client.is_handshake_confirmed());
 
     assert!(!pipe.server.is_established());
-    assert!(!pipe.server.handshake_confirmed);
+    assert!(!pipe.server.is_handshake_confirmed());
 
     test_utils::process_flight(&mut pipe.client, flight).unwrap();
 
@@ -543,7 +543,7 @@ fn handshake_confirmation(
     let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
 
     assert!(pipe.client.is_established());
-    assert!(!pipe.client.handshake_confirmed);
+    assert!(!pipe.client.is_handshake_confirmed());
 
     assert!(!pipe.server.is_established());
     assert!(!pipe.server.handshake_confirmed);
@@ -557,7 +557,7 @@ fn handshake_confirmation(
     assert!(!pipe.client.handshake_confirmed);
 
     assert!(pipe.server.is_established());
-    assert!(pipe.server.handshake_confirmed);
+    assert!(pipe.server.is_handshake_confirmed());
 
     test_utils::process_flight(&mut pipe.client, flight).unwrap();
 
@@ -565,7 +565,7 @@ fn handshake_confirmation(
     let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
 
     assert!(pipe.client.is_established());
-    assert!(pipe.client.handshake_confirmed);
+    assert!(pipe.client.is_handshake_confirmed());
 
     assert!(pipe.server.is_established());
     assert!(pipe.server.handshake_confirmed);
@@ -643,6 +643,172 @@ fn handshake_resumption(
 
     assert!(pipe.client.is_resumed());
     assert!(pipe.server.is_resumed());
+}
+
+fn shared_tls_pipe(
+    client: &Config, server: &mut Config, name: &str,
+) -> test_utils::Pipe {
+    let local = test_utils::Pipe::client_addr();
+    let peer = test_utils::Pipe::server_addr();
+    let client_id = ConnectionId::from_ref(b"client01");
+    let server_id = ConnectionId::from_ref(b"server01");
+    test_utils::Pipe {
+        client: connect_with_shared_config(
+            Some(name),
+            &client_id,
+            local,
+            peer,
+            client,
+        )
+        .unwrap(),
+        server: accept(&server_id, None, peer, local, server).unwrap(),
+    }
+}
+
+#[test]
+fn shared_config_verified_names() {
+    // This SAN certificate uses the existing examples/cert.key test key.
+    const CERT: &str = "src/tests/loopback.crt";
+    let mut client = Config::new(PROTOCOL_VERSION).unwrap();
+    client.set_application_protos(&[b"proto1"]).unwrap();
+    client
+        .load_verify_locations_from_file("src/tests/loopback-ca.crt")
+        .unwrap();
+    client.verify_peer(true);
+    let client = &client;
+    std::thread::scope(|scope| {
+        for (name, valid, sni) in [
+            ("127.0.0.1", true, None),
+            ("::1", true, None),
+            ("loopback.test", true, Some("loopback.test")),
+            ("127.0.0.2", false, None),
+            ("other.test", false, None),
+        ] {
+            scope.spawn(move || {
+                let mut server =
+                    test_utils::Pipe::default_config("cubic").unwrap();
+                server.load_cert_chain_from_pem_file(CERT).unwrap();
+                let mut pipe = shared_tls_pipe(client, &mut server, name);
+                if valid {
+                    assert_eq!(pipe.handshake(), Ok(()), "{name}");
+                    assert_eq!(pipe.server.server_name(), sni, "{name}");
+                } else {
+                    assert_eq!(pipe.handshake(), Err(Error::TlsFail), "{name}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn tls_exporter_and_cipher_suite() {
+    let mut pipe = test_utils::Pipe::new("cubic").unwrap();
+    let label = b"EXPORTER-test\x00\xff";
+    let mut out = [0; 32];
+    assert_eq!(pipe.client.tls_cipher_suite(), None);
+    assert_eq!(
+        pipe.client.export_keying_material(&mut out, label, b""),
+        Err(Error::TlsFail)
+    );
+    pipe.handshake().unwrap();
+    let suite = pipe.client.tls_cipher_suite();
+    assert!(matches!(suite, Some(0x1301..=0x1303)));
+    assert_eq!(suite, pipe.server.tls_cipher_suite());
+    let mut first = [0; 32];
+    for context in [b"".as_slice(), b"context"] {
+        pipe.client
+            .export_keying_material(&mut out, label, context)
+            .unwrap();
+        let mut peer_out = [0; 32];
+        pipe.server
+            .export_keying_material(&mut peer_out, label, context)
+            .unwrap();
+        assert_eq!(out, peer_out);
+        if context.is_empty() {
+            first = out;
+        } else {
+            assert_ne!(out, first);
+        }
+    }
+}
+
+#[test]
+fn session_der_consumes_each_ticket() {
+    let mut pipe = test_utils::Pipe::new("cubic").unwrap();
+    assert_eq!(
+        pipe.client.set_tls_session_1rtt(b"not DER"),
+        Err(Error::TlsFail)
+    );
+    for invalid in [vec![], vec![0; 16], u64::MAX.to_be_bytes().to_vec()] {
+        pipe.client.session = Some(invalid);
+        assert_eq!(pipe.client.take_tls_session_der(), None);
+        assert!(pipe.client.session().is_none());
+    }
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+
+    // Don't coalesce both NewSessionTickets into the same receive call.
+    let flight = test_utils::emit_flight_with_max_buffer(
+        &mut pipe.server,
+        128,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut tickets = Vec::new();
+    for (mut pkt, _) in flight {
+        pipe.client_recv(&mut pkt).unwrap();
+        if let Some(ticket) = pipe.client.take_tls_session_der() {
+            tickets.push(ticket);
+            assert_eq!(pipe.client.take_tls_session_der(), None);
+        }
+    }
+    assert_eq!(tickets.len(), 2);
+    assert_ne!(tickets[0], tickets[1]);
+    assert_eq!(pipe.client.session(), None);
+}
+
+#[rstest]
+fn session_1rtt_uses_new_peer_limits(#[values(false, true)] early_data: bool) {
+    let mut client = test_utils::Pipe::default_config("cubic").unwrap();
+    if early_data {
+        client.enable_early_data();
+    }
+    let mut server = test_utils::Pipe::default_config("cubic").unwrap();
+    server.set_initial_max_streams_bidi(4);
+    server.enable_early_data();
+    let mut pipe = shared_tls_pipe(&client, &mut server, "quic.tech");
+    pipe.handshake().unwrap();
+    assert_eq!(pipe.client.peer_streams_left_bidi(), 4);
+    let legacy_ticket = pipe.client.session().unwrap().to_vec();
+    let ticket = pipe.client.take_tls_session_der().unwrap();
+
+    server.set_initial_max_streams_bidi(1);
+    let mut pipe = shared_tls_pipe(&client, &mut server, "quic.tech");
+    pipe.client.set_tls_session_1rtt(&ticket).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(!pipe.client.is_in_early_data());
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+    pipe.handshake().unwrap();
+    assert!(pipe.client.is_resumed() && pipe.server.is_resumed());
+    assert_eq!(pipe.client.peer_streams_left_bidi(), 1);
+    assert_eq!(pipe.client.stream_send(0, b"a", false), Ok(1));
+    assert_eq!(
+        pipe.client.stream_send(4, b"b", false),
+        Err(Error::StreamLimit)
+    );
+
+    // The per-SSL switch must not disable early data on the shared SSL_CTX.
+    let mut sibling = shared_tls_pipe(&client, &mut server, "quic.tech");
+    sibling.client.set_session(&legacy_ticket).unwrap();
+    test_utils::emit_flight(&mut sibling.client).unwrap();
+    assert_eq!(sibling.client.is_in_early_data(), early_data);
 }
 
 #[rstest]

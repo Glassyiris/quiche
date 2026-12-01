@@ -114,6 +114,11 @@ impl Handshake {
         })
     }
 
+    pub fn set_session_1rtt(&mut self, session: &[u8]) -> Result<()> {
+        unsafe { SSL_set_early_data_enabled(self.as_mut_ptr(), 0) };
+        self.set_session(session)
+    }
+
     pub fn set_session(&mut self, session: &[u8]) -> Result<()> {
         unsafe {
             let ctx = SSL_get_SSL_CTX(self.as_ptr());
@@ -309,6 +314,7 @@ extern "C" {
         ctx: *mut SSL_CTX, key: *const u8, key_len: usize,
     ) -> c_int;
     fn SSL_CTX_set_early_data_enabled(ctx: *mut SSL_CTX, enabled: i32);
+    fn SSL_set_early_data_enabled(ssl: *mut SSL, enabled: c_int);
 
     // BoringSSL exports `SSL_CTX_set1_groups_list` as a real symbol; on
     // OpenSSL it is a header macro. See `openssl_quictls.rs` for the

@@ -1770,13 +1770,7 @@ pub fn connect(
     server_name: Option<&str>, scid: &ConnectionId, local: SocketAddr,
     peer: SocketAddr, config: &mut Config,
 ) -> Result<Connection> {
-    let mut conn = Connection::new(scid, None, None, local, peer, config, false)?;
-
-    if let Some(server_name) = server_name {
-        conn.handshake.set_host_name(server_name)?;
-    }
-
-    Ok(conn)
+    connect_with_shared_config(server_name, scid, local, peer, config)
 }
 
 /// Creates a new client-side connection using the given DCID initially.
@@ -1815,6 +1809,21 @@ pub fn connect_with_dcid(
 pub fn connect_with_buffer_factory<F: BufFactory>(
     server_name: Option<&str>, scid: &ConnectionId, local: SocketAddr,
     peer: SocketAddr, config: &mut Config,
+) -> Result<Connection<F>> {
+    connect_with_shared_config(server_name, scid, local, peer, config)
+}
+
+/// Creates a client connection from a configuration shared by immutable
+/// reference.
+///
+/// Each connection owns its TLS handshake. Creating connections concurrently
+/// does not require locking the configuration. As with [`connect`], a DNS name
+/// is used for SNI and certificate verification; an IP literal is verified
+/// against the certificate's IP subject alternative names without sending SNI.
+#[inline]
+pub fn connect_with_shared_config<F: BufFactory>(
+    server_name: Option<&str>, scid: &ConnectionId, local: SocketAddr,
+    peer: SocketAddr, config: &Config,
 ) -> Result<Connection<F>> {
     let mut conn = Connection::new(scid, None, None, local, peer, config, false)?;
 
@@ -2035,7 +2044,7 @@ impl<F: BufFactory> Connection<F> {
     fn new(
         scid: &ConnectionId, retry_cids: Option<RetryConnectionIds>,
         client_dcid: Option<&ConnectionId>, local: SocketAddr, peer: SocketAddr,
-        config: &mut Config, is_server: bool,
+        config: &Config, is_server: bool,
     ) -> Result<Connection<F>> {
         let tls = config.tls_ctx.new_handshake()?;
         Connection::with_tls(
@@ -2493,6 +2502,17 @@ impl<F: BufFactory> Connection<F> {
         self.process_peer_transport_params(peer_params)?;
 
         Ok(())
+    }
+
+    /// Restores a TLS session for 1-RTT resumption, without restoring old QUIC
+    /// transport parameters. Disables early data on this connection only.
+    ///
+    /// Call this before sending or receiving any packets on a new client
+    /// connection. The input is the DER returned by
+    /// [`Self::take_tls_session_der`], not the combined session and
+    /// transport parameters from [`Self::session`].
+    pub fn set_tls_session_1rtt(&mut self, session_der: &[u8]) -> Result<()> {
+        self.handshake.set_session_1rtt(session_der)
     }
 
     /// Sets the `max_idle_timeout` transport parameter, in milliseconds.
@@ -7798,6 +7818,45 @@ impl<F: BufFactory> Connection<F> {
         self.session.as_deref()
     }
 
+    /// Takes the latest TLS session as DER, excluding peer transport
+    /// parameters.
+    ///
+    /// Returns `None` until a ticket arrives and after it has been taken. A
+    /// subsequent ticket makes a new session available. Taking a ticket also
+    /// consumes the value returned by [`Self::session`]. Keep it confidential.
+    pub fn take_tls_session_der(&mut self) -> Option<Vec<u8>> {
+        let mut blob = self.session.take()?;
+        let mut b = octets::Octets::with_slice(&blob);
+        let len = usize::try_from(b.get_u64().ok()?).ok()?;
+        if len == 0 {
+            return None;
+        }
+        b.get_bytes(len).ok()?;
+        if b.get_u64().ok()? != b.cap() as u64 {
+            return None;
+        }
+        blob.copy_within(8..8 + len, 0);
+        blob.truncate(len);
+        Some(blob)
+    }
+
+    /// Derives connection-specific keying material using the TLS exporter.
+    ///
+    /// Peers must pass the same output length, label and context to derive the
+    /// same bytes. An empty context is supported. Returns [`Error::TlsFail`]
+    /// when the exporter secret is not available.
+    pub fn export_keying_material(
+        &self, out: &mut [u8], label: &[u8], context: &[u8],
+    ) -> Result<()> {
+        self.handshake.export_keying_material(out, label, context)
+    }
+
+    /// Returns the IANA TLS cipher suite identifier, or `None` before a cipher
+    /// suite has been negotiated.
+    pub fn tls_cipher_suite(&self) -> Option<u16> {
+        self.handshake.cipher_suite()
+    }
+
     /// Returns the source connection ID.
     ///
     /// When there are multiple IDs, and if there is an active path, the ID used
@@ -7894,6 +7953,13 @@ impl<F: BufFactory> Connection<F> {
     #[inline]
     pub fn is_established(&self) -> bool {
         self.handshake_completed
+    }
+
+    /// Returns whether the QUIC handshake is confirmed. On the server this
+    /// occurs at handshake completion; on the client confirmation can follow
+    /// [`Self::is_established`].
+    pub fn is_handshake_confirmed(&self) -> bool {
+        self.handshake_confirmed
     }
 
     /// Returns true if the connection is resumed.
