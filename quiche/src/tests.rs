@@ -33,6 +33,7 @@ use crate::Header;
 use rstest::rstest;
 
 mod send_policy;
+mod transport_health;
 
 /// Pick a numeric expectation based on the active `boring` major version.
 ///
@@ -9905,6 +9906,7 @@ fn dgram_recv_queue_overflow(
     assert_eq!(pipe.client.dgram_send(b"hola, mundo"), Ok(()));
 
     assert_eq!(pipe.advance(), Ok(()));
+    assert_eq!(pipe.server.stats().dgram_recv_dropped, 1);
 
     let result1 = pipe.server.dgram_recv(&mut buf);
     assert_eq!(result1, Ok(11));

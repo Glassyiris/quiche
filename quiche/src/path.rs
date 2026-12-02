@@ -197,6 +197,13 @@ pub struct Path {
     /// Number of packets sent on this path.
     pub sent_count: usize,
 
+    pub(crate) sent_ack_eliciting: u64,
+    pub(crate) acked_ack_eliciting: u64,
+    pub(crate) sent_pmtud_probes: u64,
+    pub(crate) lost_pmtud_probes: u64,
+    pub(crate) ack_frames_rx: u64,
+    pub(crate) congestion_events: u64,
+
     /// Number of packets received on this path.
     pub recv_count: usize,
 
@@ -305,6 +312,12 @@ impl Path {
             ),
             received_challenges_max_len: path_challenge_recv_max_queue_len,
             sent_count: 0,
+            sent_ack_eliciting: 0,
+            acked_ack_eliciting: 0,
+            sent_pmtud_probes: 0,
+            lost_pmtud_probes: 0,
+            ack_frames_rx: 0,
+            congestion_events: 0,
             recv_count: 0,
             retrans_count: 0,
             total_pto_count: 0,
@@ -586,6 +599,12 @@ impl Path {
             active: self.active,
             recv: self.recv_count,
             sent: self.sent_count,
+            sent_ack_eliciting: self.sent_ack_eliciting,
+            acked_ack_eliciting: self.acked_ack_eliciting,
+            sent_pmtud_probes: self.sent_pmtud_probes,
+            lost_pmtud_probes: self.lost_pmtud_probes,
+            ack_frames_rx: self.ack_frames_rx,
+            congestion_events: self.congestion_events,
             lost: self.recovery.lost_count(),
             retrans: self.retrans_count,
             total_pto_count: self.total_pto_count,
@@ -1006,6 +1025,28 @@ pub struct PathStats {
 
     /// The number of QUIC packets sent.
     pub sent: usize,
+
+    /// Ack-eliciting packets sent on this path.
+    pub sent_ack_eliciting: u64,
+
+    /// Ack-eliciting packets sent on this path and newly acknowledged. Late
+    /// ACKs are included only while recovery retains the packet's flags;
+    /// gcongestion does not recover those flags after declaring a packet lost.
+    pub acked_ack_eliciting: u64,
+
+    /// Path MTU probes sent on this path.
+    pub sent_pmtud_probes: u64,
+
+    /// Path MTU probes first declared lost on this path.
+    pub lost_pmtud_probes: u64,
+
+    /// Valid ACK frames received on this path, regardless of the path used
+    /// to send the acknowledged packets. Includes duplicate ACK frames.
+    pub ack_frames_rx: u64,
+
+    /// ACK or loss-timer detection batches that first declared non-probe
+    /// in-flight bytes lost on this path. PTO alone does not count.
+    pub congestion_events: u64,
 
     /// The number of QUIC packets that were lost.
     pub lost: usize,

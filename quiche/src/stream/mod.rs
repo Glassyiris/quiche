@@ -226,6 +226,7 @@ pub struct StreamMap<F: BufFactory = DefaultBufFactory> {
 
     /// The maximum size of a stream window.
     max_stream_window: u64,
+    min_stream_recv_window: u64,
     max_recv_buf_chunks: Option<NonZeroUsize>,
 
     /// Total number of bytes in send buffers across all streams.
@@ -369,7 +370,11 @@ impl<F: BufFactory> StreamMap<F> {
                     },
                 };
 
-                let initial_window = max_rx_data;
+                let initial_window = if is_bidi(id) || !local {
+                    max_rx_data.max(self.min_stream_recv_window)
+                } else {
+                    max_rx_data
+                };
                 let mut s = Stream::new(
                     id,
                     max_rx_data,
@@ -379,6 +384,9 @@ impl<F: BufFactory> StreamMap<F> {
                     self.max_stream_window,
                 );
                 s.recv.max_chunks = self.max_recv_buf_chunks;
+                if s.recv.max_data_next() > max_rx_data {
+                    self.almost_full.insert(id);
+                }
 
                 let is_writable = s.is_writable();
 
@@ -395,6 +403,31 @@ impl<F: BufFactory> StreamMap<F> {
         }
 
         Ok(stream)
+    }
+
+    /// Raises the receive window floor for existing and future application
+    /// streams.
+    pub(crate) fn ensure_recv_window_lower_bound(&mut self, floor: u64) {
+        let floor = floor.min(self.max_stream_window).min(octets::MAX_VAR_INT);
+        if floor <= self.min_stream_recv_window {
+            return;
+        }
+        self.min_stream_recv_window = floor;
+        for (&id, s) in &mut self.streams {
+            if s.accepts_credit() && s.recv.raise_window(floor) {
+                self.almost_full.insert(id);
+            }
+        }
+    }
+
+    /// Largest current window among streams with an open receive side.
+    pub(crate) fn max_stream_rx_window(&self) -> u64 {
+        self.streams
+            .values()
+            .filter(|s| s.accepts_credit())
+            .map(|s| s.recv.window())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Adds the stream ID to the readable streams set.
@@ -954,6 +987,11 @@ impl<F: BufFactory> Stream<F> {
             incremental: priority_key.incremental,
             priority_key,
         }
+    }
+
+    /// Returns whether this stream can still use more receive credit.
+    pub(crate) fn accepts_credit(&self) -> bool {
+        (self.bidi || !self.local) && self.recv.accepts_credit()
     }
 
     /// Returns true if the stream has data to read.

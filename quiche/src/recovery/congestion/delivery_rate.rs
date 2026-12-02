@@ -505,6 +505,8 @@ mod tests {
             lost_packets: 0,
             lost_bytes: 0,
             acked_bytes: mss * packet_count,
+            acked_ack_eliciting: packet_count,
+            lost_pmtud_probes: 0,
             spurious_losses: 0,
         });
     }

@@ -190,6 +190,10 @@ pub struct OnAckReceivedOutcome {
     pub lost_packets: usize,
     pub lost_bytes: usize,
     pub acked_bytes: usize,
+    /// Newly acknowledged ack-eliciting packets identified by this sender.
+    pub acked_ack_eliciting: usize,
+    /// PMTU probes first declared lost while processing this ACK.
+    pub lost_pmtud_probes: usize,
     pub spurious_losses: usize,
 }
 
@@ -197,6 +201,8 @@ pub struct OnAckReceivedOutcome {
 pub struct OnLossDetectionTimeoutOutcome {
     pub lost_packets: usize,
     pub lost_bytes: usize,
+    /// PMTU probes first declared lost in this detection pass.
+    pub lost_pmtud_probes: usize,
 }
 
 #[enum_dispatch::enum_dispatch]
@@ -246,7 +252,7 @@ pub trait RecoveryOps {
     );
     fn on_path_change(
         &mut self, epoch: packet::Epoch, now: Instant, _trace_id: &str,
-    ) -> (usize, usize);
+    ) -> OnLossDetectionTimeoutOutcome;
     fn loss_detection_timer(&self) -> Option<Instant>;
     fn cwnd(&self) -> usize;
     fn cwnd_available(&self) -> usize;
@@ -1295,6 +1301,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 2,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 2 * 1000,
@@ -1396,6 +1404,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 2,
+                lost_pmtud_probes: 0,
                 lost_packets: 2,
                 lost_bytes: 2000,
                 acked_bytes: 2 * 1000,
@@ -1585,6 +1595,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 3,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 3 * 1000,
@@ -1687,6 +1699,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 2,
+                lost_pmtud_probes: 0,
                 lost_packets: 1,
                 lost_bytes: 1000,
                 acked_bytes: 1000 * 2,
@@ -1722,6 +1736,12 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: if cc_algorithm_name == "bbr2_gcongestion" {
+                    1
+                } else {
+                    2
+                },
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 1000,
@@ -1842,6 +1862,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 1,
+                lost_pmtud_probes: 0,
                 lost_packets: 1,
                 lost_bytes: 1000,
                 acked_bytes: 1000,
@@ -1869,6 +1891,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 0,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 0,
@@ -1900,6 +1924,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 1,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 1000,
@@ -1929,6 +1955,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 1,
+                lost_pmtud_probes: 0,
                 lost_packets: 1,
                 lost_bytes: 1000,
                 acked_bytes: 1000,
@@ -2017,6 +2045,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 1,
+                lost_pmtud_probes: 0,
                 lost_packets: 1,
                 lost_bytes: 1000,
                 acked_bytes: 1000,
@@ -2045,6 +2075,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 0,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 0,
@@ -2084,6 +2116,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 1,
+                lost_pmtud_probes: 0,
                 lost_packets: 1,
                 lost_bytes: 1000,
                 acked_bytes: 1000,
@@ -2116,6 +2150,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 0,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 0,
@@ -2217,6 +2253,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 10,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 12000,
@@ -2387,6 +2425,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 1,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 6000,
@@ -2416,6 +2456,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 1,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 6000,
@@ -2458,6 +2500,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 1,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 1000,
@@ -2566,6 +2610,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 2,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 2400,
@@ -2629,6 +2675,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 2,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 2 * 1000,
@@ -2657,6 +2705,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 2,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 2 * 1000,
@@ -2795,6 +2845,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 2,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 2 * 1000,
@@ -2884,6 +2936,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 10,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: total_bytes_sent,
@@ -2973,6 +3027,8 @@ mod tests {
             )
             .unwrap(),
             OnAckReceivedOutcome {
+                acked_ack_eliciting: 3,
+                lost_pmtud_probes: 0,
                 lost_packets: 0,
                 lost_bytes: 0,
                 acked_bytes: 3600,
@@ -3032,6 +3088,8 @@ mod tests {
                 )
                 .unwrap(),
                 OnAckReceivedOutcome {
+                    acked_ack_eliciting: 1,
+                    lost_pmtud_probes: 0,
                     lost_packets: 0,
                     lost_bytes: 0,
                     acked_bytes: 0,

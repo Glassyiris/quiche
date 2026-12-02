@@ -125,7 +125,7 @@ struct AckedDetectionResult {
     acked_bytes: usize,
     spurious_losses: usize,
     spurious_pkt_thresh: Option<u64>,
-    has_ack_eliciting: bool,
+    acked_ack_eliciting: usize,
 }
 
 struct LossDetectionResult {
@@ -184,7 +184,7 @@ impl RecoveryEpoch {
         let mut acked_bytes = 0;
         let mut spurious_losses = 0;
         let mut spurious_pkt_thresh = None;
-        let mut has_ack_eliciting = false;
+        let mut acked_ack_eliciting = 0;
 
         let largest_ack_received = peer_sent_ack_ranges.last().unwrap();
         let largest_acked = self
@@ -241,7 +241,7 @@ impl RecoveryEpoch {
 
                             self.acked_frames.extend(frames);
 
-                            has_ack_eliciting |= ack_eliciting;
+                            acked_ack_eliciting += usize::from(ack_eliciting);
 
                             trace!("{trace_id} packet newly acked {pkt_num}");
                         },
@@ -266,7 +266,7 @@ impl RecoveryEpoch {
             acked_bytes,
             spurious_losses,
             spurious_pkt_thresh,
-            has_ack_eliciting,
+            acked_ack_eliciting,
         })
     }
 
@@ -573,7 +573,7 @@ impl GRecovery {
 
     fn detect_and_remove_lost_packets(
         &mut self, epoch: packet::Epoch, now: Instant,
-    ) -> (usize, usize) {
+    ) -> OnLossDetectionTimeoutOutcome {
         let loss_delay =
             self.rtt_stats.loss_delay(self.loss_thresh.time_thresh());
         let lost = &mut self.lost_reuse;
@@ -593,11 +593,16 @@ impl GRecovery {
         self.bytes_in_flight
             .saturating_subtract(lost_bytes + pmtud_lost_bytes, now);
 
+        let lost_pmtud_probes = pmtud_lost_packets.len();
         for pkt in pmtud_lost_packets {
             self.pacer.on_packet_neutered(pkt);
         }
 
-        (lost_bytes, lost_packets)
+        OnLossDetectionTimeoutOutcome {
+            lost_bytes,
+            lost_packets,
+            lost_pmtud_probes,
+        }
     }
 
     fn loss_time_and_space(&self) -> (Option<Instant>, packet::Epoch) {
@@ -823,7 +828,7 @@ impl RecoveryOps for GRecovery {
             acked_bytes,
             spurious_losses,
             spurious_pkt_thresh,
-            has_ack_eliciting,
+            acked_ack_eliciting,
         } = self.epochs[epoch].detect_and_remove_acked_packets(
             peer_sent_ack_ranges,
             &mut self.newly_acked,
@@ -858,7 +863,7 @@ impl RecoveryOps for GRecovery {
 
         // Check if largest packet is newly acked.
         let update_rtt = largest_newly_acked.pkt_num == largest_acked_pkt_num &&
-            has_ack_eliciting;
+            acked_ack_eliciting > 0;
         if update_rtt {
             let latest_rtt = now - largest_newly_acked.time_sent;
             self.rtt_stats.update_rtt(
@@ -869,8 +874,7 @@ impl RecoveryOps for GRecovery {
             );
         }
 
-        let (lost_bytes, lost_packets) =
-            self.detect_and_remove_lost_packets(epoch, now);
+        let loss = self.detect_and_remove_lost_packets(epoch, now);
 
         self.pacer.on_congestion_event(
             update_rtt,
@@ -885,15 +889,17 @@ impl RecoveryOps for GRecovery {
         );
 
         self.pto_count = 0;
-        self.lost_count += lost_packets;
+        self.lost_count += loss.lost_packets;
 
         self.set_loss_detection_timer(handshake_status, now);
 
         trace!("{trace_id} {self:?}");
 
         Ok(OnAckReceivedOutcome {
-            lost_packets,
-            lost_bytes,
+            lost_packets: loss.lost_packets,
+            lost_bytes: loss.lost_bytes,
+            lost_pmtud_probes: loss.lost_pmtud_probes,
+            acked_ack_eliciting,
             acked_bytes,
             spurious_losses,
         })
@@ -908,8 +914,7 @@ impl RecoveryOps for GRecovery {
         if earliest_loss_time.is_some() {
             let prior_in_flight = self.bytes_in_flight.get();
 
-            let (lost_bytes, lost_packets) =
-                self.detect_and_remove_lost_packets(epoch, now);
+            let loss = self.detect_and_remove_lost_packets(epoch, now);
 
             self.pacer.on_congestion_event(
                 false,
@@ -923,15 +928,12 @@ impl RecoveryOps for GRecovery {
                 &mut self.recovery_stats,
             );
 
-            self.lost_count += lost_packets;
+            self.lost_count += loss.lost_packets;
 
             self.set_loss_detection_timer(handshake_status, now);
 
             trace!("{trace_id} {self:?}");
-            return OnLossDetectionTimeoutOutcome {
-                lost_packets,
-                lost_bytes,
-            };
+            return loss;
         }
 
         let epoch = if self.bytes_in_flight.get() > 0 {
@@ -1003,10 +1005,7 @@ impl RecoveryOps for GRecovery {
         self.set_loss_detection_timer(handshake_status, now);
 
         trace!("{trace_id} {self:?}");
-        OnLossDetectionTimeoutOutcome {
-            lost_packets: 0,
-            lost_bytes: 0,
-        }
+        OnLossDetectionTimeoutOutcome::default()
     }
 
     fn on_pkt_num_space_discarded(
@@ -1026,11 +1025,8 @@ impl RecoveryOps for GRecovery {
 
     fn on_path_change(
         &mut self, epoch: packet::Epoch, now: Instant, _trace_id: &str,
-    ) -> (usize, usize) {
-        let (lost_bytes, lost_packets) =
-            self.detect_and_remove_lost_packets(epoch, now);
-
-        (lost_packets, lost_bytes)
+    ) -> OnLossDetectionTimeoutOutcome {
+        self.detect_and_remove_lost_packets(epoch, now)
     }
 
     fn loss_detection_timer(&self) -> Option<Instant> {
@@ -1154,7 +1150,7 @@ impl RecoveryOps for GRecovery {
     ) -> (usize, usize) {
         let ret = self.detect_and_remove_lost_packets(epoch, now);
         self.epochs[epoch].drain_acked_and_lost_packets();
-        ret
+        (ret.lost_bytes, ret.lost_packets)
     }
 
     #[cfg(test)]

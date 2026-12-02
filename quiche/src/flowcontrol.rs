@@ -78,7 +78,6 @@ impl FlowControl {
     }
 
     /// Returns the consumed bytes by the receiver.
-    #[cfg(test)]
     pub fn consumed(&self) -> u64 {
         self.consumed
     }
@@ -95,12 +94,15 @@ impl FlowControl {
     pub fn should_update_max_data(&self) -> bool {
         let available_window = self.max_data - self.consumed;
 
-        available_window < (self.window / 2)
+        self.max_data < octets::MAX_VAR_INT &&
+            available_window < (self.window / 2)
     }
 
     /// Returns the new max_data limit.
     pub fn max_data_next(&self) -> u64 {
-        self.consumed + self.window
+        self.consumed
+            .saturating_add(self.window)
+            .min(octets::MAX_VAR_INT)
     }
 
     /// Commits the new max_data limit.
@@ -115,7 +117,9 @@ impl FlowControl {
     pub fn autotune_window(&mut self, now: Instant, rtt: Duration) {
         if let Some(last_update) = self.last_update {
             if now - last_update < rtt * WINDOW_TRIGGER_FACTOR {
-                self.set_window(self.window * WINDOW_INCREASE_FACTOR);
+                self.set_window(
+                    self.window.saturating_mul(WINDOW_INCREASE_FACTOR),
+                );
             }
         }
     }
@@ -124,13 +128,14 @@ impl FlowControl {
         self.window = std::cmp::min(window, self.max_window);
     }
 
-    /// Make sure the lower bound of the window is same to
-    /// the current window.
-    pub fn ensure_window_lower_bound(&mut self, min_window: u64) {
-        if min_window > self.window {
-            // ... we still need to clamp to `max_window`
+    /// Raises the window up to the configured cap. Returns whether that
+    /// increase produced new credit that can be advertised to the peer.
+    pub fn ensure_window_lower_bound(&mut self, min_window: u64) -> bool {
+        let old = self.window;
+        if min_window > old {
             self.set_window(min_window);
         }
+        self.window > old && self.max_data_next() > self.max_data
     }
 }
 

@@ -1511,6 +1511,7 @@ where
 
     /// Total number of received DATAGRAM frames.
     dgram_recv_count: usize,
+    dgram_recv_dropped: u64,
 
     /// Total number of bytes received from the peer.
     rx_data: u64,
@@ -2229,6 +2230,7 @@ impl<F: BufFactory> Connection<F> {
             retrans_count: 0,
             dgram_sent_count: 0,
             dgram_recv_count: 0,
+            dgram_recv_dropped: 0,
             sent_bytes: 0,
             recv_bytes: 0,
             acked_bytes: 0,
@@ -5093,6 +5095,10 @@ impl<F: BufFactory> Connection<F> {
                         continue;
                     },
                 };
+                if !stream.accepts_credit() {
+                    self.streams.remove_almost_full(stream_id);
+                    continue;
+                }
 
                 // Autotune the stream window size, but only if this is not a
                 // retransmission (on a retransmit the stream will be in
@@ -5786,6 +5792,8 @@ impl<F: BufFactory> Connection<F> {
         self.sent_bytes += written as u64;
         path.sent_count += 1;
         path.sent_bytes += written as u64;
+        path.sent_ack_eliciting += u64::from(ack_eliciting);
+        path.sent_pmtud_probes += u64::from(is_pmtud_probe);
 
         if allow_data &&
             self.dgram_send_queue.byte_size() > path.recovery.cwnd_available()
@@ -7460,6 +7468,7 @@ impl<F: BufFactory> Connection<F> {
                     let OnLossDetectionTimeoutOutcome {
                         lost_packets,
                         lost_bytes,
+                        lost_pmtud_probes,
                     } = p.on_loss_detection_timeout(
                         handshake_status,
                         now,
@@ -7469,6 +7478,8 @@ impl<F: BufFactory> Connection<F> {
 
                     self.lost_count += lost_packets;
                     self.lost_bytes += lost_bytes as u64;
+                    p.lost_pmtud_probes += lost_pmtud_probes as u64;
+                    p.congestion_events += u64::from(lost_bytes > 0);
 
                     qlog_with_type!(QLOG_METRICS, self.qlog, q, {
                         p.recovery.maybe_qlog(q, now);
@@ -8231,6 +8242,36 @@ impl<F: BufFactory> Connection<F> {
         self.local_error.as_ref()
     }
 
+    /// Returns connection credit and the largest current window among open
+    /// receive streams. Collecting that maximum scans the existing streams.
+    pub fn flow_control_stats(&self) -> FlowControlStats {
+        FlowControlStats {
+            rx_data: self.rx_data,
+            rx_consumed: self.flow_control.consumed(),
+            rx_max_data: self.flow_control.max_data(),
+            rx_window: self.flow_control.window(),
+            max_stream_rx_window: self.streams.max_stream_rx_window(),
+            tx_data: self.tx_data,
+            tx_max_data: self.max_tx_data,
+        }
+    }
+
+    /// Raises receive window floors, subject to the configured connection and
+    /// stream window caps. Applies to open receive streams and future ones.
+    /// Increased credit is queued for advertisement, not committed until the
+    /// corresponding MAX_DATA or MAX_STREAM_DATA frame is written.
+    pub fn ensure_recv_window_lower_bound(
+        &mut self, conn_floor: u64, stream_floor: u64,
+    ) {
+        if self
+            .flow_control
+            .ensure_window_lower_bound(conn_floor.min(octets::MAX_VAR_INT))
+        {
+            self.should_send_max_data = true;
+        }
+        self.streams.ensure_recv_window_lower_bound(stream_floor);
+    }
+
     /// Collects and returns statistics about the connection.
     #[inline]
     pub fn stats(&self) -> Stats {
@@ -8246,6 +8287,7 @@ impl<F: BufFactory> Connection<F> {
             lost_bytes: self.lost_bytes,
             stream_retrans_bytes: self.stream_retrans_bytes,
             dgram_recv: self.dgram_recv_count,
+            dgram_recv_dropped: self.dgram_recv_dropped,
             dgram_sent: self.dgram_sent_count,
             paths_count: self.paths.len(),
             reset_stream_count_local: self.reset_stream_local_count,
@@ -8788,6 +8830,8 @@ impl<F: BufFactory> Connection<F> {
                         lost_packets,
                         lost_bytes,
                         acked_bytes,
+                        acked_ack_eliciting,
+                        lost_pmtud_probes,
                         spurious_losses,
                     } = p.recovery.on_ack_received(
                         &ranges,
@@ -8816,7 +8860,11 @@ impl<F: BufFactory> Connection<F> {
                     self.lost_bytes += lost_bytes as u64;
                     self.acked_bytes += acked_bytes as u64;
                     self.spurious_lost_count += spurious_losses;
+                    p.acked_ack_eliciting += acked_ack_eliciting as u64;
+                    p.lost_pmtud_probes += lost_pmtud_probes as u64;
+                    p.congestion_events += u64::from(lost_bytes > 0);
                 }
+                self.paths.get_mut(recv_path_id)?.ack_frames_rx += 1;
             },
 
             frame::Frame::ResetStream {
@@ -9308,8 +9356,11 @@ impl<F: BufFactory> Connection<F> {
                 }
 
                 // If recv queue is full, discard oldest
-                if self.dgram_recv_queue.is_full() {
-                    self.dgram_recv_queue.pop();
+                if self.dgram_recv_queue.is_full() &&
+                    self.dgram_recv_queue.pop().is_some()
+                {
+                    self.dgram_recv_dropped =
+                        self.dgram_recv_dropped.saturating_add(1);
                 }
 
                 self.dgram_recv_queue.push(data.into())?;
@@ -9618,12 +9669,16 @@ impl<F: BufFactory> Connection<F> {
             for &e in packet::Epoch::epochs(
                 packet::Epoch::Initial..=packet::Epoch::Application,
             ) {
-                let (lost_packets, lost_bytes) = old_active_path
-                    .recovery
-                    .on_path_change(e, now, &self.trace_id);
+                let loss = old_active_path.recovery.on_path_change(
+                    e,
+                    now,
+                    &self.trace_id,
+                );
 
-                self.lost_count += lost_packets;
-                self.lost_bytes += lost_bytes as u64;
+                self.lost_count += loss.lost_packets;
+                self.lost_bytes += loss.lost_bytes as u64;
+                old_active_path.lost_pmtud_probes +=
+                    loss.lost_pmtud_probes as u64;
             }
         }
 
@@ -9850,6 +9905,26 @@ impl std::fmt::Display for AddrTupleFmt {
     }
 }
 
+/// Snapshot of QUIC application stream flow control, in bytes.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct FlowControlStats {
+    /// Aggregate receive credit used by stream offsets, including gaps.
+    pub rx_data: u64,
+    /// Receive credit consumed by reading or discarding stream data.
+    pub rx_consumed: u64,
+    /// Currently advertised connection receive limit.
+    pub rx_max_data: u64,
+    /// Current connection receive window, including any pending increase.
+    pub rx_window: u64,
+    /// Largest current window among open receive streams; zero if none.
+    pub max_stream_rx_window: u64,
+    /// Connection send credit used by application stream data.
+    pub tx_data: u64,
+    /// Connection send limit advertised by the peer.
+    pub tx_max_data: u64,
+}
+
 /// Statistics about the connection.
 ///
 /// A connection's statistics can be collected using the [`stats()`] method.
@@ -9890,6 +9965,9 @@ pub struct Stats {
 
     /// The number of DATAGRAM frames received.
     pub dgram_recv: usize,
+
+    /// Received DATAGRAMs evicted from a full receive queue to admit new ones.
+    pub dgram_recv_dropped: u64,
 
     /// The number of DATAGRAM frames sent.
     pub dgram_sent: usize,

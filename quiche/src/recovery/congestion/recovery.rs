@@ -105,6 +105,7 @@ struct AckedDetectionResult {
     spurious_losses: usize,
     spurious_pkt_thresh: Option<u64>,
     has_ack_eliciting: bool,
+    acked_ack_eliciting: usize,
     has_in_flight_spurious_loss: bool,
 }
 
@@ -113,6 +114,7 @@ struct LossDetectionResult {
     lost_packets: usize,
     lost_bytes: usize,
     pmtud_lost_bytes: usize,
+    lost_pmtud_probes: usize,
 }
 
 impl RecoveryEpoch {
@@ -128,6 +130,7 @@ impl RecoveryEpoch {
         let mut spurious_losses = 0;
         let mut spurious_pkt_thresh = None;
         let mut has_ack_eliciting = false;
+        let mut acked_ack_eliciting = 0;
         let mut has_in_flight_spurious_loss = false;
 
         let largest_ack_received = peer_sent_ack_ranges
@@ -176,6 +179,7 @@ impl RecoveryEpoch {
                     spurious_pkt_thresh
                         .get_or_insert(largest_acked - unacked.pkt_num + 1);
                     unacked.time_acked = Some(now);
+                    acked_ack_eliciting += usize::from(unacked.ack_eliciting);
 
                     if unacked.in_flight {
                         has_in_flight_spurious_loss = true;
@@ -204,6 +208,7 @@ impl RecoveryEpoch {
                         .extend(std::mem::take(&mut unacked.frames));
 
                     has_ack_eliciting |= unacked.ack_eliciting;
+                    acked_ack_eliciting += usize::from(unacked.ack_eliciting);
                     unacked.time_acked = Some(now);
                 }
             }
@@ -216,6 +221,7 @@ impl RecoveryEpoch {
             spurious_losses,
             spurious_pkt_thresh,
             has_ack_eliciting,
+            acked_ack_eliciting,
             has_in_flight_spurious_loss,
         })
     }
@@ -236,6 +242,7 @@ impl RecoveryEpoch {
         let mut lost_packets = 0;
         let mut lost_bytes = 0;
         let mut pmtud_lost_bytes = 0;
+        let mut lost_pmtud_probes = 0;
 
         let mut largest_lost_pkt = None;
 
@@ -257,6 +264,7 @@ impl RecoveryEpoch {
                 unacked.time_lost = Some(now);
 
                 if unacked.is_pmtud_probe {
+                    lost_pmtud_probes += 1;
                     pmtud_lost_bytes += unacked.size;
                     self.in_flight_count -= 1;
 
@@ -300,6 +308,7 @@ impl RecoveryEpoch {
             lost_packets,
             lost_bytes,
             pmtud_lost_bytes,
+            lost_pmtud_probes,
         }
     }
 
@@ -527,7 +536,7 @@ impl LegacyRecovery {
 
     fn detect_lost_packets(
         &mut self, epoch: Epoch, now: Instant, trace_id: &str,
-    ) -> (usize, usize) {
+    ) -> OnLossDetectionTimeoutOutcome {
         let loss_delay = cmp::max(self.rtt_stats.latest_rtt, self.rtt())
             .mul_f64(self.time_thresh);
 
@@ -564,7 +573,11 @@ impl LegacyRecovery {
 
         self.congestion.lost_count += loss.lost_packets;
 
-        (loss.lost_packets, loss.lost_bytes)
+        OnLossDetectionTimeoutOutcome {
+            lost_packets: loss.lost_packets,
+            lost_bytes: loss.lost_bytes,
+            lost_pmtud_probes: loss.lost_pmtud_probes,
+        }
     }
 }
 
@@ -674,6 +687,7 @@ impl RecoveryOps for LegacyRecovery {
             spurious_losses,
             spurious_pkt_thresh,
             has_ack_eliciting,
+            acked_ack_eliciting,
             has_in_flight_spurious_loss,
         } = self.epochs[epoch].detect_and_remove_acked_packets(
             now,
@@ -697,7 +711,10 @@ impl RecoveryOps for LegacyRecovery {
         }
 
         if self.newly_acked.is_empty() {
-            return Ok(OnAckReceivedOutcome::default());
+            return Ok(OnAckReceivedOutcome {
+                acked_ack_eliciting,
+                ..Default::default()
+            });
         }
 
         let largest_newly_acked = self.newly_acked.last().unwrap();
@@ -725,8 +742,7 @@ impl RecoveryOps for LegacyRecovery {
 
         // Detect and mark lost packets without removing them from the sent
         // packets list.
-        let (lost_packets, lost_bytes) =
-            self.detect_lost_packets(epoch, now, trace_id);
+        let loss = self.detect_lost_packets(epoch, now, trace_id);
 
         self.congestion.on_packets_acked(
             self.bytes_in_flight.get(),
@@ -745,8 +761,10 @@ impl RecoveryOps for LegacyRecovery {
             .drain_acked_and_lost_packets(now - self.rtt_stats.rtt());
 
         Ok(OnAckReceivedOutcome {
-            lost_packets,
-            lost_bytes,
+            lost_packets: loss.lost_packets,
+            lost_bytes: loss.lost_bytes,
+            lost_pmtud_probes: loss.lost_pmtud_probes,
+            acked_ack_eliciting,
             acked_bytes,
             spurious_losses,
         })
@@ -760,16 +778,12 @@ impl RecoveryOps for LegacyRecovery {
 
         if earliest_loss_time.is_some() {
             // Time threshold loss detection.
-            let (lost_packets, lost_bytes) =
-                self.detect_lost_packets(epoch, now, trace_id);
+            let loss = self.detect_lost_packets(epoch, now, trace_id);
 
             self.set_loss_detection_timer(handshake_status, now);
 
             trace!("{trace_id} {self:?}");
-            return OnLossDetectionTimeoutOutcome {
-                lost_packets,
-                lost_bytes,
-            };
+            return loss;
         }
 
         let epoch = if self.bytes_in_flight.get() > 0 {
@@ -832,10 +846,7 @@ impl RecoveryOps for LegacyRecovery {
 
         trace!("{trace_id} {self:?}");
 
-        OnLossDetectionTimeoutOutcome {
-            lost_packets: 0,
-            lost_bytes: 0,
-        }
+        OnLossDetectionTimeoutOutcome::default()
     }
 
     fn on_pkt_num_space_discarded(
@@ -871,7 +882,7 @@ impl RecoveryOps for LegacyRecovery {
 
     fn on_path_change(
         &mut self, epoch: Epoch, now: Instant, trace_id: &str,
-    ) -> (usize, usize) {
+    ) -> OnLossDetectionTimeoutOutcome {
         // Time threshold loss detection.
         self.detect_lost_packets(epoch, now, trace_id)
     }
@@ -1006,7 +1017,8 @@ impl RecoveryOps for LegacyRecovery {
     fn detect_lost_packets_for_test(
         &mut self, epoch: Epoch, now: Instant,
     ) -> (usize, usize) {
-        self.detect_lost_packets(epoch, now, "")
+        let loss = self.detect_lost_packets(epoch, now, "");
+        (loss.lost_packets, loss.lost_bytes)
     }
 
     // FIXME only used by gcongestion

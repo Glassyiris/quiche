@@ -428,7 +428,7 @@ impl RecvBuf {
     }
 
     /// Return the new max_data limit.
-    pub fn max_data_next(&mut self) -> u64 {
+    pub fn max_data_next(&self) -> u64 {
         self.flow_control.max_data_next()
     }
 
@@ -440,6 +440,16 @@ impl RecvBuf {
     /// Return the current window.
     pub fn window(&self) -> u64 {
         self.flow_control.window()
+    }
+
+    /// Whether more receive credit can still be used on this stream.
+    pub(super) fn accepts_credit(&self) -> bool {
+        self.fin_off.is_none() && !self.drain
+    }
+
+    /// Raises the receive window and reports newly advertisable credit.
+    pub(super) fn raise_window(&mut self, floor: u64) -> bool {
+        self.flow_control.ensure_window_lower_bound(floor)
     }
 
     /// Autotune the window size.
