@@ -26,6 +26,7 @@
 
 mod bbr;
 mod bbr2;
+mod brutal;
 pub mod pacer;
 mod recovery;
 
@@ -33,6 +34,8 @@ use std::fmt::Debug;
 use std::str::FromStr;
 use std::time::Instant;
 
+use self::bbr2::BBRv2;
+use self::brutal::Brutal;
 pub use self::recovery::GRecovery;
 use crate::recovery::bandwidth::Bandwidth;
 
@@ -51,6 +54,17 @@ pub struct Acked {
     pub(super) time_sent: Instant,
 }
 
+/// Statically dispatched sender owned by a path's pacer.
+#[enum_dispatch::enum_dispatch(CongestionControl)]
+// BBR already lives inline in Pacer; don't add a heap allocation per path.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub(crate) enum GccSender {
+    Bbr2(BBRv2),
+    Brutal(Brutal),
+}
+
+#[enum_dispatch::enum_dispatch]
 pub(super) trait CongestionControl: Debug {
     /// Returns the name of the current state of the congestion control state
     /// machine. Used to annotate qlogs after state transitions.
@@ -124,6 +138,24 @@ pub(super) trait CongestionControl: Debug {
     fn update_mss(&mut self, new_mss: usize);
 
     fn on_app_limited(&mut self, _bytes_in_flight: usize) {}
+
+    fn time_sent_set_to_now(&self) -> bool {
+        true
+    }
+
+    fn rtt_persistent_jump_count(&self) -> u64 {
+        0
+    }
+
+    #[cfg(feature = "qlog")]
+    fn send_rate(&self) -> Option<Bandwidth> {
+        None
+    }
+
+    #[cfg(feature = "qlog")]
+    fn ack_rate(&self) -> Option<Bandwidth> {
+        None
+    }
 
     #[cfg(feature = "qlog")]
     fn ssthresh(&self) -> Option<u64> {

@@ -42,8 +42,11 @@ use crate::recovery::MAX_PTO_PROBES_COUNT;
 use crate::recovery::PACKET_REORDER_TIME_THRESHOLD;
 
 use super::bbr2::BBRv2;
+use super::brutal::Brutal;
 use super::pacer::Pacer;
 use super::Acked;
+use super::CongestionControl;
+use super::GccSender;
 use super::Lost;
 
 // Congestion Control
@@ -499,27 +502,24 @@ pub struct GRecovery {
 }
 
 impl GRecovery {
-    #[cfg(feature = "qlog")]
-    fn send_rate(&self) -> Bandwidth {
-        self.pacer.send_rate().unwrap_or(Bandwidth::zero())
-    }
-
-    #[cfg(feature = "qlog")]
-    fn ack_rate(&self) -> Bandwidth {
-        self.pacer.ack_rate().unwrap_or(Bandwidth::zero())
-    }
-
     pub fn new(recovery_config: &RecoveryConfig) -> Option<Self> {
         let cc = match recovery_config.cc_algorithm {
-            CongestionControlAlgorithm::Bbr2Gcongestion => BBRv2::new(
-                recovery_config.initial_congestion_window_packets,
-                MAX_WINDOW_PACKETS,
-                recovery_config.max_send_udp_payload_size,
+            CongestionControlAlgorithm::Bbr2Gcongestion =>
+                GccSender::Bbr2(BBRv2::new(
+                    recovery_config.initial_congestion_window_packets,
+                    MAX_WINDOW_PACKETS,
+                    recovery_config.max_send_udp_payload_size,
+                    recovery_config.initial_rtt,
+                    recovery_config.custom_bbr_params.as_ref(),
+                )),
+            CongestionControlAlgorithm::Brutal => GccSender::Brutal(Brutal::new(
+                recovery_config.brutal_rate_bps,
                 recovery_config.initial_rtt,
-                recovery_config.custom_bbr_params.as_ref(),
-            ),
+                recovery_config.max_send_udp_payload_size,
+            )),
             _ => return None,
         };
+        let initial_burst_size = cc.initial_burst_size();
 
         Some(Self {
             epochs: Default::default(),
@@ -555,6 +555,7 @@ impl GRecovery {
                 recovery_config
                     .max_pacing_rate
                     .map(Bandwidth::from_mbits_per_second),
+                initial_burst_size,
             ),
 
             newly_acked: Vec::new(),
@@ -1202,8 +1203,8 @@ impl RecoveryOps for GRecovery {
                     .to_bytes_per_second(),
             ),
             delivery_rate: Some(self.delivery_rate().to_bytes_per_second()),
-            send_rate: Some(self.send_rate().to_bytes_per_second()),
-            ack_rate: Some(self.ack_rate().to_bytes_per_second()),
+            send_rate: self.pacer.send_rate().map(Bandwidth::to_bytes_per_second),
+            ack_rate: self.pacer.ack_rate().map(Bandwidth::to_bytes_per_second),
             lost_packets: Some(self.lost_count as u64),
             lost_bytes: Some(self.bytes_lost),
             pto_count: Some(self.pto_count),
@@ -1258,6 +1259,169 @@ impl std::fmt::Debug for GRecovery {
 mod tests {
     use super::*;
     use crate::Config;
+
+    fn brutal_config() -> Config {
+        let mut config = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        config.set_cc_algorithm_name("brutal").unwrap();
+        config
+    }
+
+    #[test]
+    fn brutal_window_and_loss() {
+        let mut cfg = brutal_config();
+        assert_eq!(cfg.cc_algorithm as u32, 6);
+        let default = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        assert_eq!(default.cwnd(), 416_250); // 10 Mbps, 333 ms
+        cfg.set_initial_rtt(Duration::from_millis(200));
+        cfg.set_brutal_rate_bps(8_000_000);
+        cfg.set_max_pacing_rate(1); // Mbps; caps the pacer, not the window.
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+        let rate = Bandwidth::from_mbits_per_second(8);
+        assert_eq!(r.cwnd(), 200_000);
+        assert_eq!(r.delivery_rate(), rate);
+        assert_eq!(r.max_bandwidth(), Some(rate));
+        let capped_rate = Bandwidth::from_mbits_per_second(1);
+        assert_eq!(r.pacer.pacing_rate(0, &r.rtt_stats), capped_rate);
+
+        let lost = [Lost {
+            packet_number: 1,
+            bytes_lost: 1200,
+        }];
+        r.pacer.on_packet_sent(now, 0, 1, 1200, true, &r.rtt_stats);
+        r.pacer.on_congestion_event(
+            false,
+            1200,
+            0,
+            now,
+            &[],
+            &lost,
+            2,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        assert_eq!(r.cwnd(), 200_000);
+        assert_eq!(r.pacer.pacing_rate(0, &r.rtt_stats), capped_rate);
+
+        r.rtt_stats.update_rtt(
+            Duration::from_millis(80),
+            Duration::ZERO,
+            now,
+            true,
+        );
+        r.pacer.on_congestion_event(
+            true,
+            0,
+            0,
+            now,
+            &[],
+            &[],
+            2,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        assert_eq!(r.cwnd(), 80_000);
+        assert_eq!(r.delivery_rate(), rate);
+    }
+
+    #[test]
+    fn brutal_mss_floor() {
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(7);
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        assert_eq!(r.delivery_rate().to_bytes_per_second(), 1);
+        assert_eq!(r.cwnd(), 12_000);
+        r.pmtud_update_max_datagram_size(1472);
+        assert_eq!(r.cwnd(), 14_720);
+        let b = Brutal::new(u64::MAX, Duration::MAX, 1200);
+        assert_eq!(b.get_congestion_window(), usize::MAX);
+        assert!(b.can_send(usize::MAX - 1));
+        assert!(b.is_cwnd_limited(usize::MAX));
+    }
+
+    #[rstest::rstest]
+    #[case::below_lumpy(800_000, 0, 1, 12_000)]
+    #[case::lumpy_boundary(1_200_000, 0, 2, 8_000)]
+    #[case::five_mbps(5_000_000, 0, 2, 1_920)]
+    #[case::ten_mbps(10_000_000, 1, 2, 960)]
+    fn brutal_idle_release(
+        #[case] bps: u64, #[case] free: usize, #[case] charged: usize,
+        #[case] interval_us: u64,
+    ) {
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(bps);
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let start = Instant::now();
+        assert_eq!(r.get_next_release_time().can_burst(), free != 0);
+        // Exercise both construction and a fresh idle restart after the
+        // previous burst was charged. Burst permission applies to the next pkt.
+        for now in [start, start + Duration::from_secs(1)] {
+            assert_eq!(r.get_next_release_time().time(now), None);
+            for i in 0..free + charged {
+                r.pacer.on_packet_sent(
+                    now,
+                    i * 1200,
+                    i as u64,
+                    1200,
+                    true,
+                    &r.rtt_stats,
+                );
+                let next = r.get_next_release_time();
+                if i < free {
+                    assert_eq!(next.time(now), None);
+                } else {
+                    let n = (i + 1 - free) as u64;
+                    assert_eq!(
+                        next.time(now),
+                        Some(now + Duration::from_micros(n * interval_us))
+                    );
+                    assert_eq!(next.can_burst(), i + 1 < free + charged);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bbr_initial_burst_unchanged() {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        cfg.set_initial_congestion_window_packets(32);
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+        for i in 0..10 {
+            assert!(r.get_next_release_time().can_burst());
+            r.pacer.on_packet_sent(
+                now,
+                i * 1200,
+                i as u64,
+                1200,
+                true,
+                &r.rtt_stats,
+            );
+            assert_eq!(r.get_next_release_time().time(now), None);
+        }
+        assert!(!r.get_next_release_time().can_burst());
+        r.pacer
+            .on_packet_sent(now, 12_000, 10, 1200, true, &r.rtt_stats);
+        assert!(r.get_next_release_time().time(now).is_some());
+    }
+
+    #[cfg(feature = "qlog")]
+    #[test]
+    fn brutal_reports_no_sampled_rates() {
+        let mut r =
+            GRecovery::new(&RecoveryConfig::from_config(&brutal_config()))
+                .unwrap();
+        assert_eq!(r.state_str(Instant::now()), "brutal");
+        let Some(EventData::QuicMetricsUpdated(metrics)) =
+            r.get_updated_qlog_event_data()
+        else {
+            panic!("expected initial recovery metrics");
+        };
+        assert_eq!(metrics.ssthresh, None);
+        assert!(!metrics.ex_data.contains_key("cf_send_rate"));
+        assert!(!metrics.ex_data.contains_key("cf_ack_rate"));
+    }
 
     #[test]
     fn loss_threshold() {

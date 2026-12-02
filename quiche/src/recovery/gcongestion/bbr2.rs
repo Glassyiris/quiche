@@ -552,10 +552,6 @@ impl BBRv2 {
         }
     }
 
-    pub fn time_sent_set_to_now(&self) -> bool {
-        self.params.time_sent_set_to_now
-    }
-
     fn on_exit_quiescence(&mut self, now: Instant) {
         if let Some(last_quiescence_start) = self.last_quiescence_start.take() {
             self.mode.do_on_exit_quiescence(
@@ -654,23 +650,38 @@ impl BBRv2 {
         let bdp = network_model.bdp1(network_model.bandwidth_estimate());
         bdp.min(self.get_congestion_window())
     }
-
-    #[cfg(feature = "qlog")]
-    pub(crate) fn send_rate(&self) -> Option<Bandwidth> {
-        self.mode.network_model().send_rate()
-    }
-
-    #[cfg(feature = "qlog")]
-    pub(crate) fn ack_rate(&self) -> Option<Bandwidth> {
-        self.mode.network_model().ack_rate()
-    }
-
-    pub(crate) fn rtt_persistent_jump_count(&self) -> u64 {
-        self.mode.network_model().rtt_persistent_jump_count()
-    }
 }
 
 impl CongestionControl for BBRv2 {
+    fn time_sent_set_to_now(&self) -> bool {
+        self.params.time_sent_set_to_now
+    }
+
+    fn rtt_persistent_jump_count(&self) -> u64 {
+        self.mode.network_model().rtt_persistent_jump_count()
+    }
+
+    // BBR's qlog rates historically start at zero until a sample arrives.
+    #[cfg(feature = "qlog")]
+    fn send_rate(&self) -> Option<Bandwidth> {
+        Some(
+            self.mode
+                .network_model()
+                .send_rate()
+                .unwrap_or(Bandwidth::zero()),
+        )
+    }
+
+    #[cfg(feature = "qlog")]
+    fn ack_rate(&self) -> Option<Bandwidth> {
+        Some(
+            self.mode
+                .network_model()
+                .ack_rate()
+                .unwrap_or(Bandwidth::zero()),
+        )
+    }
+
     #[cfg(feature = "qlog")]
     fn state_str(&self) -> &'static str {
         self.mode.state_str()

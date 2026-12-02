@@ -331,6 +331,8 @@ impl From<CongestionControlAlgorithm> for &'static CongestionControlOps {
             // LegacyRecovery never gets a RecoveryConfig with the
             // Bbr2Gcongestion algorithm.
             CongestionControlAlgorithm::Bbr2Gcongestion => unreachable!(),
+            CongestionControlAlgorithm::Brutal =>
+                unreachable!("Brutal uses gcongestion"),
             #[cfg(feature = "congestion_window_unchecked_available")]
             CongestionControlAlgorithm::CongestionWindowUnchecked =>
                 &CONGESTION_WINDOW_UNCHECKED,

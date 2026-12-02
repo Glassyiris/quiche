@@ -134,6 +134,8 @@ pub struct RecoveryConfig {
     pub max_send_udp_payload_size: usize,
     pub max_ack_delay: Duration,
     pub cc_algorithm: CongestionControlAlgorithm,
+    /// Brutal's configured target rate in bits per second.
+    pub brutal_rate_bps: u64,
     pub custom_bbr_params: Option<BbrParams>,
     pub hystart: bool,
     pub pacing: bool,
@@ -152,6 +154,7 @@ impl RecoveryConfig {
             max_send_udp_payload_size: config.max_send_udp_payload_size,
             max_ack_delay: Duration::ZERO,
             cc_algorithm: config.cc_algorithm,
+            brutal_rate_bps: config.brutal_rate_bps,
             custom_bbr_params: config.custom_bbr_params,
             hystart: config.hystart,
             pacing: config.pacing,
@@ -416,6 +419,10 @@ pub enum CongestionControlAlgorithm {
         doc(cfg(feature = "congestion_window_unchecked_available"))
     )]
     CongestionWindowUnchecked = 5,
+    /// Fixed-rate paced sender (`brutal` in string form). Its window follows
+    /// the target rate and smoothed RTT, not packet loss. Use only with a
+    /// rate appropriate for the path; see [`Config::set_brutal_rate_bps`].
+    Brutal          = 6,
 }
 
 impl FromStr for CongestionControlAlgorithm {
@@ -431,6 +438,7 @@ impl FromStr for CongestionControlAlgorithm {
             "bbr" => Ok(CongestionControlAlgorithm::Bbr2Gcongestion),
             "bbr2" => Ok(CongestionControlAlgorithm::Bbr2Gcongestion),
             "bbr2_gcongestion" => Ok(CongestionControlAlgorithm::Bbr2Gcongestion),
+            "brutal" => Ok(CongestionControlAlgorithm::Brutal),
             #[cfg(feature = "congestion_window_unchecked_available")]
             "congestion_window_unchecked" =>
                 Ok(CongestionControlAlgorithm::CongestionWindowUnchecked),

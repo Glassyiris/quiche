@@ -450,6 +450,8 @@ pub const MIN_CLIENT_INITIAL_LEN: usize = 1200;
 /// The default initial RTT.
 const DEFAULT_INITIAL_RTT: Duration = Duration::from_millis(333);
 
+const DEFAULT_BRUTAL_RATE_BPS: u64 = 10_000_000;
+
 const PAYLOAD_MIN_LEN: usize = 4;
 
 // PATH_CHALLENGE (9 bytes) + AEAD tag (16 bytes).
@@ -586,6 +588,7 @@ pub struct Config {
     grease: bool,
 
     cc_algorithm: CongestionControlAlgorithm,
+    brutal_rate_bps: u64,
     custom_bbr_params: Option<BbrParams>,
     initial_congestion_window_packets: usize,
     unchecked_congestion_window: usize,
@@ -671,6 +674,7 @@ impl Config {
             application_protos: Vec::new(),
             grease: true,
             cc_algorithm: CongestionControlAlgorithm::CUBIC,
+            brutal_rate_bps: DEFAULT_BRUTAL_RATE_BPS,
             custom_bbr_params: None,
             initial_congestion_window_packets:
                 DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS,
@@ -1136,6 +1140,15 @@ impl Config {
     /// The default value is `CongestionControlAlgorithm::CUBIC`.
     pub fn set_cc_algorithm(&mut self, algo: CongestionControlAlgorithm) {
         self.cc_algorithm = algo;
+    }
+
+    /// Sets Brutal's target sending rate in bits per second (default 10 Mbps).
+    ///
+    /// The rate is rounded down to whole bytes per second with a minimum of
+    /// one byte per second. This has no effect on other controllers and does
+    /// not itself select [`CongestionControlAlgorithm::Brutal`].
+    pub fn set_brutal_rate_bps(&mut self, bps: u64) {
+        self.brutal_rate_bps = bps;
     }
 
     /// Sets custom BBR settings.

@@ -30,7 +30,6 @@
 
 use std::time::Instant;
 
-use crate::recovery::gcongestion::bbr2::BBRv2;
 use crate::recovery::gcongestion::Bandwidth;
 use crate::recovery::gcongestion::CongestionControl;
 use crate::recovery::rtt::RttStats;
@@ -39,6 +38,7 @@ use crate::recovery::ReleaseDecision;
 use crate::recovery::ReleaseTime;
 
 use super::Acked;
+use super::GccSender;
 use super::Lost;
 
 /// Congestion window fraction that the pacing sender allows in bursts during
@@ -58,12 +58,25 @@ const LUMPY_PACING_MIN_BANDWIDTH_KBPS: Bandwidth =
 /// never larger than the current CWND in packets.
 const INITIAL_UNPACED_BURST: usize = 10;
 
+impl GccSender {
+    /// Returns the uncharged packet allowance before pacing begins.
+    pub(super) fn initial_burst_size(&self) -> usize {
+        match self {
+            Self::Bbr2(_) => INITIAL_UNPACED_BURST,
+            // These tokens precede the first packet charged by lumpy pacing.
+            Self::Brutal(b) => usize::from(
+                b.max_bandwidth() >= Bandwidth::from_mbits_per_second(10),
+            ),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Pacer {
     /// Should this [`Pacer`] be making any release decisions?
     enabled: bool,
     /// Underlying sender
-    sender: BBRv2,
+    sender: GccSender,
     /// The maximum rate the [`Pacer`] will use.
     max_pacing_rate: Option<Bandwidth>,
     /// Number of unpaced packets to be sent before packets are delayed.
@@ -80,19 +93,18 @@ pub struct Pacer {
 }
 
 impl Pacer {
-    /// Create a new [`Pacer`] with and underlying [`Congestion`]
-    /// implementation, and an optional throttling as specified by
-    /// `max_pacing_rate`.
+    /// Creates a pacer with an optional rate limit and idle burst allowance.
     pub(crate) fn new(
-        enabled: bool, congestion: BBRv2, max_pacing_rate: Option<Bandwidth>,
+        enabled: bool, sender: GccSender, max_pacing_rate: Option<Bandwidth>,
+        initial_burst_size: usize,
     ) -> Self {
         Pacer {
             enabled,
-            sender: congestion,
+            sender,
             max_pacing_rate,
-            burst_tokens: INITIAL_UNPACED_BURST,
+            burst_tokens: initial_burst_size,
             ideal_next_packet_send_time: ReleaseTime::Immediate,
-            initial_burst_size: INITIAL_UNPACED_BURST,
+            initial_burst_size,
             lumpy_tokens: 0,
             pacing_limited: false,
         }
