@@ -32,6 +32,7 @@ mod recovery;
 
 use std::fmt::Debug;
 use std::str::FromStr;
+use std::time::Duration;
 use std::time::Instant;
 
 use self::bbr2::BBRv2;
@@ -173,7 +174,6 @@ pub(super) trait CongestionControl: Debug {
 /// connections on the shared network.
 #[derive(Debug, Default, Copy, Clone, PartialEq)]
 #[repr(C)]
-#[doc(hidden)]
 pub struct BbrParams {
     /// Controls the BBR startup gain.
     pub startup_cwnd_gain: Option<f32>,
@@ -273,6 +273,34 @@ pub struct BbrParams {
     /// Selects the RTT jump detector implementation.
     #[cfg(feature = "internal")]
     pub rtt_jump_detector: Option<BbrRttJumpDetector>,
+
+    /// Minimum interval between ProbeRTT min-RTT refreshes (default 10 s).
+    pub probe_rtt_period: Option<Duration>,
+
+    /// Fraction of estimated BDP to keep in flight in ProbeRTT (default 0.5).
+    pub probe_rtt_inflight_target_bdp_fraction: Option<f32>,
+
+    /// Whether quiescence can postpone unnecessary ProbeRTT (default true).
+    pub avoid_unnecessary_probe_rtt: Option<bool>,
+
+    /// Maximum rounds before a Reno-coexistence bandwidth probe (default 63).
+    pub probe_bw_probe_max_rounds: Option<usize>,
+
+    /// Fraction removed in a loss response. The retained fraction is
+    /// `1.0 - beta`: the default of 0.3 retains 0.7 times the previous bound.
+    pub beta: Option<f32>,
+
+    /// Fraction reserved as headroom below the in-flight upper bound
+    /// (default 0.15).
+    pub inflight_hi_headroom: Option<f32>,
+
+    /// Congestion window ceiling in packets. An explicit ceiling is at least
+    /// the initial window and two packets, and still applies when a pacing
+    /// rate limit is configured. `None` keeps BBR's initial 20,000-packet
+    /// ceiling and its existing pacing adjustments. Raising the ceiling may
+    /// also require raising
+    /// [`crate::Config::set_max_outstanding_sent_packets`].
+    pub max_window_packets: Option<usize>,
 }
 
 /// Selects which RTT jump detector BBR uses.

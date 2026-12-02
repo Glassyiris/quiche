@@ -252,6 +252,12 @@ impl Params {
         apply_override!(probe_bw_up_cwnd_gain);
         apply_override!(probe_rtt_pacing_gain);
         apply_override!(probe_rtt_cwnd_gain);
+        apply_override!(probe_rtt_period);
+        apply_override!(probe_rtt_inflight_target_bdp_fraction);
+        apply_override!(avoid_unnecessary_probe_rtt);
+        apply_override!(probe_bw_probe_max_rounds);
+        apply_override!(beta);
+        apply_override!(inflight_hi_headroom);
         apply_override!(max_probe_up_queue_rounds);
         apply_override!(loss_threshold);
         apply_override!(use_bytes_delivered_for_inflight_hi);
@@ -433,6 +439,18 @@ impl<T: Ord + Clone + Copy + From<u8>> Limits<T> {
     }
 }
 
+// The usual rate calculation fits a window in u64 nano-bits. An explicitly
+// configured multi-GiB window may not, even when the final rate fits.
+fn window_bandwidth(bytes: usize, rtt: Duration) -> Bandwidth {
+    if bytes as u64 <= u64::MAX / 8_000_000_000 {
+        return Bandwidth::from_bytes_and_time_delta(bytes, rtt);
+    }
+    let bytes_per_sec = bytes as u128 * 1_000_000_000 / rtt.as_nanos().max(1);
+    Bandwidth::from_bytes_per_second(
+        bytes_per_sec.min(u128::from(u64::MAX / 8)) as u64
+    )
+}
+
 fn initial_pacing_rate(
     cwnd_in_bytes: usize, smoothed_rtt: Duration, params: &Params,
 ) -> Bandwidth {
@@ -440,7 +458,7 @@ fn initial_pacing_rate(
         return Bandwidth::from_bytes_per_second(pacing_rate);
     }
 
-    Bandwidth::from_bytes_and_time_delta(cwnd_in_bytes, smoothed_rtt) * 2.885
+    window_bandwidth(cwnd_in_bytes, smoothed_rtt) * 2.885
 }
 
 #[derive(Debug)]
@@ -452,6 +470,9 @@ pub(crate) struct BBRv2 {
     pacing_rate: Bandwidth,
 
     cwnd_limits: Limits<usize>,
+    // The pacer can replace its RTT-derived byte limit. An explicit packet
+    // ceiling must survive those replacements and subsequent MSS changes.
+    pacing_ceiling_packets: usize,
 
     initial_cwnd: usize,
 
@@ -523,7 +544,7 @@ impl BBRv2 {
         max_segment_size: usize, smoothed_rtt: Duration,
         custom_bbr_params: Option<&BbrParams>,
     ) -> Self {
-        let cwnd = initial_congestion_window * max_segment_size;
+        let cwnd = initial_congestion_window.saturating_mul(max_segment_size);
 
         let params = if let Some(custom_bbr_settings) = custom_bbr_params {
             DEFAULT_PARAMS.with_overrides(custom_bbr_settings)
@@ -531,9 +552,11 @@ impl BBRv2 {
             DEFAULT_PARAMS
         };
 
-        let min_cwnd =
-            params.min_cwnd_packets.unwrap_or(initial_congestion_window) *
-                max_segment_size;
+        let min_cwnd = params
+            .min_cwnd_packets
+            .unwrap_or(initial_congestion_window)
+            .min(max_congestion_window)
+            .saturating_mul(max_segment_size);
 
         BBRv2 {
             mode: Mode::startup(BBRv2NetworkModel::new(&params, smoothed_rtt)),
@@ -541,9 +564,16 @@ impl BBRv2 {
             pacing_rate: initial_pacing_rate(cwnd, smoothed_rtt, &params),
             cwnd_limits: Limits {
                 lo: min_cwnd,
-                hi: max_congestion_window * max_segment_size,
+                hi: max_congestion_window.saturating_mul(max_segment_size),
             },
-            initial_cwnd: initial_congestion_window * max_segment_size,
+            pacing_ceiling_packets: if custom_bbr_params
+                .is_some_and(|p| p.max_window_packets.is_some())
+            {
+                max_congestion_window
+            } else {
+                usize::MAX // Preserve the legacy pacing-cap policy.
+            },
+            initial_cwnd: cwnd,
             last_sample_is_app_limited: false,
             has_non_app_limited_sample: false,
             last_quiescence_start: None,
@@ -578,10 +608,8 @@ impl BBRv2 {
 
         if network_model.total_bytes_acked() == bytes_acked as u64 {
             // After the first ACK, cwnd is still the initial congestion window.
-            self.pacing_rate = Bandwidth::from_bytes_and_time_delta(
-                self.cwnd,
-                network_model.min_rtt(),
-            );
+            self.pacing_rate =
+                window_bandwidth(self.cwnd, network_model.min_rtt());
 
             if let Some(pacing_rate) =
                 self.params.initial_pacing_rate_bytes_per_second
@@ -628,10 +656,13 @@ impl BBRv2 {
 
         let prior_cwnd = self.cwnd;
         if network_model.full_bandwidth_reached() {
-            target_cwnd += network_model.max_ack_height();
-            self.cwnd = target_cwnd.min(prior_cwnd + bytes_acked);
-        } else if prior_cwnd < target_cwnd || prior_cwnd < 2 * self.initial_cwnd {
-            self.cwnd = prior_cwnd + bytes_acked;
+            target_cwnd =
+                target_cwnd.saturating_add(network_model.max_ack_height());
+            self.cwnd = target_cwnd.min(prior_cwnd.saturating_add(bytes_acked));
+        } else if prior_cwnd < target_cwnd ||
+            prior_cwnd < self.initial_cwnd.saturating_mul(2)
+        {
+            self.cwnd = prior_cwnd.saturating_add(bytes_acked);
         }
 
         self.cwnd = self
@@ -809,14 +840,17 @@ impl CongestionControl for BBRv2 {
     }
 
     fn update_mss(&mut self, new_mss: usize) {
-        self.cwnd_limits.hi = (self.cwnd_limits.hi as u64 * new_mss as u64 /
-            self.mss as u64) as usize;
-        self.cwnd_limits.lo = (self.cwnd_limits.lo as u64 * new_mss as u64 /
-            self.mss as u64) as usize;
-        self.cwnd =
-            (self.cwnd as u64 * new_mss as u64 / self.mss as u64) as usize;
-        self.initial_cwnd = (self.initial_cwnd as u64 * new_mss as u64 /
-            self.mss as u64) as usize;
+        // Clamp after division, not before: a large byte limit can rescale
+        // exactly even when the intermediate product overflows usize.
+        let rescale = |bytes: usize| {
+            let scaled = (bytes as u128).saturating_mul(new_mss as u128) /
+                self.mss as u128;
+            scaled.min(usize::MAX as u128) as usize
+        };
+        self.cwnd_limits.hi = rescale(self.cwnd_limits.hi);
+        self.cwnd_limits.lo = rescale(self.cwnd_limits.lo);
+        self.cwnd = rescale(self.cwnd);
+        self.initial_cwnd = rescale(self.initial_cwnd);
         if self.params.scale_pacing_rate_by_mss {
             self.pacing_rate =
                 self.pacing_rate * (new_mss as f64 / self.mss as f64);
@@ -834,7 +868,8 @@ impl CongestionControl for BBRv2 {
     }
 
     fn limit_cwnd(&mut self, max_cwnd: usize) {
-        self.cwnd_limits.hi = max_cwnd
+        self.cwnd_limits.hi =
+            max_cwnd.min(self.pacing_ceiling_packets.saturating_mul(self.mss));
     }
 }
 
@@ -843,6 +878,89 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::explicit(Some(100), 120_000)]
+    #[case::legacy(None, 240_000)]
+    fn bbr_pacer_can_relax_its_own_limit(
+        #[case] max_window_packets: Option<usize>, #[case] expected: usize,
+    ) {
+        let params = BbrParams {
+            min_cwnd_packets: Some(100),
+            max_window_packets,
+            ..Default::default()
+        };
+        let mut cc = BBRv2::new(
+            10,
+            max_window_packets.unwrap_or(20_000),
+            1200,
+            Duration::from_millis(100),
+            Some(&params),
+        );
+        cc.limit_cwnd(60_000);
+        cc.update_congestion_window(240_000);
+        assert_eq!(cc.get_congestion_window(), 60_000);
+        cc.limit_cwnd(240_000);
+        cc.update_congestion_window(240_000);
+        assert_eq!(cc.get_congestion_window(), expected);
+        cc.update_mss(1500);
+        assert_eq!(cc.get_congestion_window(), expected / 1200 * 1500);
+    }
+
+    #[test]
+    fn bbr_custom_probe_settings() {
+        let overrides = BbrParams {
+            probe_rtt_period: Some(Duration::from_secs(3)),
+            probe_rtt_inflight_target_bdp_fraction: Some(0.375),
+            avoid_unnecessary_probe_rtt: Some(false),
+            probe_bw_probe_max_rounds: Some(19),
+            inflight_hi_headroom: Some(0.25),
+            ..Default::default()
+        };
+        let rtt = Duration::from_millis(100);
+        let mut cc = BBRv2::new(10, 20_000, 1200, rtt, Some(&overrides));
+        let model = cc.mode.network_model_mut();
+        model.set_inflight_hi(40_000);
+        assert_eq!(model.inflight_hi_with_headroom(&cc.params), 30_000);
+        let start = model.min_rtt_timestamp();
+        let mut event = BBRv2CongestionEvent::new(start, 12_000, 0, false);
+        event.sample_min_rtt = Some(rtt);
+        event.event_time =
+            start + Duration::from_secs(3) - Duration::from_nanos(1);
+        assert!(!model.maybe_expire_min_rtt(&event, &cc.params));
+        event.event_time += Duration::from_nanos(1);
+        assert!(model.maybe_expire_min_rtt(&event, &cc.params));
+        assert_eq!(cc.params.probe_rtt_inflight_target_bdp_fraction, 0.375);
+        assert!(!cc.params.avoid_unnecessary_probe_rtt);
+        assert_eq!(cc.params.probe_bw_probe_max_rounds, 19);
+    }
+
+    #[test]
+    fn bbr_custom_beta_loss_response() {
+        let params = DEFAULT_PARAMS.with_overrides(&BbrParams {
+            beta: Some(0.25),
+            ..Default::default()
+        });
+        let rtt = Duration::from_millis(100);
+        let mut model = BBRv2NetworkModel::new(&params, rtt);
+        let now = Instant::now();
+        model.on_packet_sent(now, 0, 1, 1200, true);
+        model.on_packet_sent(now, 1200, 2, 1200, true);
+        let mut event = BBRv2CongestionEvent::new(now + rtt, 20_000, 2400, false);
+        model.on_congestion_event_start(
+            &[Acked {
+                pkt_num: 2,
+                time_sent: now,
+            }],
+            &[Lost {
+                packet_number: 1,
+                bytes_lost: 1200,
+            }],
+            &mut event,
+            &params,
+        );
+        assert_eq!(model.inflight_lo(), 15_000); // 20,000 × (1 - 0.25)
+    }
 
     #[rstest]
     fn update_mss(#[values(false, true)] scale_pacing_rate_by_mss: bool) {

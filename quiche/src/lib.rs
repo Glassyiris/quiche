@@ -1159,8 +1159,16 @@ impl Config {
     /// `CongestionControlAlgorithm::Bbr2Gcongestion` is set.
     ///
     /// The default value is `None`.
-    #[cfg(feature = "internal")]
-    #[doc(hidden)]
+    ///
+    /// ```
+    /// let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+    /// config.set_cc_algorithm_name("bbr2")?;
+    /// config.set_custom_bbr_params(quiche::BbrParams {
+    ///     max_window_packets: Some(32_768),
+    ///     ..Default::default()
+    /// });
+    /// # Ok::<(), quiche::Error>(())
+    /// ```
     pub fn set_custom_bbr_params(&mut self, custom_bbr_settings: BbrParams) {
         self.custom_bbr_params = Some(custom_bbr_settings);
     }

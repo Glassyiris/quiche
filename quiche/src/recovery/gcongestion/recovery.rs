@@ -39,6 +39,7 @@ use crate::recovery::INITIAL_TIME_THRESHOLD;
 use crate::recovery::MAX_OUTSTANDING_NON_ACK_ELICITING;
 use crate::recovery::MAX_PACKET_THRESHOLD;
 use crate::recovery::MAX_PTO_PROBES_COUNT;
+use crate::recovery::MINIMUM_WINDOW_PACKETS;
 use crate::recovery::PACKET_REORDER_TIME_THRESHOLD;
 
 use super::bbr2::BBRv2;
@@ -504,14 +505,21 @@ pub struct GRecovery {
 impl GRecovery {
     pub fn new(recovery_config: &RecoveryConfig) -> Option<Self> {
         let cc = match recovery_config.cc_algorithm {
-            CongestionControlAlgorithm::Bbr2Gcongestion =>
+            CongestionControlAlgorithm::Bbr2Gcongestion => {
+                let params = recovery_config.custom_bbr_params.as_ref();
+                let max_window = params
+                    .and_then(|p| p.max_window_packets)
+                    .unwrap_or(MAX_WINDOW_PACKETS)
+                    .max(recovery_config.initial_congestion_window_packets)
+                    .max(MINIMUM_WINDOW_PACKETS);
                 GccSender::Bbr2(BBRv2::new(
                     recovery_config.initial_congestion_window_packets,
-                    MAX_WINDOW_PACKETS,
+                    max_window,
                     recovery_config.max_send_udp_payload_size,
                     recovery_config.initial_rtt,
-                    recovery_config.custom_bbr_params.as_ref(),
-                )),
+                    params,
+                ))
+            },
             CongestionControlAlgorithm::Brutal => GccSender::Brutal(Brutal::new(
                 recovery_config.brutal_rate_bps,
                 recovery_config.initial_rtt,
@@ -1259,6 +1267,50 @@ impl std::fmt::Debug for GRecovery {
 mod tests {
     use super::*;
     use crate::Config;
+
+    #[rstest::rstest]
+    #[case::high_bdp(Some(32_768), 10, 32_768)]
+    #[case::default(None, 10, 20_000)]
+    #[case::initial_floor(Some(0), 10, 10)]
+    #[case::two_packet_floor(Some(1), 1, 2)]
+    #[case::wide_product(Some(usize::MAX / 2400), 10, usize::MAX / 2400)]
+    #[case::saturated(Some(usize::MAX), 10, usize::MAX)]
+    #[case::saturated_initial(Some(1), usize::MAX, usize::MAX)]
+    fn bbr_window_ceiling(
+        #[case] max_window_packets: Option<usize>, #[case] initial: usize,
+        #[case] expected: usize,
+    ) {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        cfg.set_initial_congestion_window_packets(initial);
+        cfg.set_custom_bbr_params(crate::BbrParams {
+            // A high floor makes the cap observable on the very first ACK.
+            min_cwnd_packets: Some(usize::MAX),
+            max_window_packets,
+            ..Default::default()
+        });
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+        let ack = Acked {
+            pkt_num: 1,
+            time_sent: now,
+        };
+        r.pacer.on_packet_sent(now, 0, 1, 1200, true, &r.rtt_stats);
+        r.pacer.on_congestion_event(
+            true,
+            1200,
+            0,
+            now + r.rtt(),
+            &[ack],
+            &[],
+            2,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        assert_eq!(r.cwnd(), expected.saturating_mul(1200));
+        r.pmtud_update_max_datagram_size(1452);
+        assert_eq!(r.cwnd(), expected.saturating_mul(1452));
+    }
 
     fn brutal_config() -> Config {
         let mut config = Config::new(crate::PROTOCOL_VERSION).unwrap();
