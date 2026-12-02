@@ -32,6 +32,8 @@ use crate::Header;
 
 use rstest::rstest;
 
+mod send_policy;
+
 /// Pick a numeric expectation based on the active `boring` major version.
 ///
 /// `boring` 5.x ships BoringSSL with post-quantum (X25519MLKEM768) key
@@ -987,7 +989,20 @@ fn handshake_0rtt_reordered(
     assert_eq!(r.next(), None);
 
     // Initial packet is also received.
-    assert_eq!(pipe.server_recv(&mut initial), Ok(initial.len()));
+    let now = Instant::now() + Duration::from_secs(3);
+    let info = RecvInfo {
+        from: test_utils::Pipe::client_addr(),
+        to: test_utils::Pipe::server_addr(),
+    };
+    assert_eq!(
+        pipe.server.recv_at(&mut initial, info, now),
+        Ok(initial.len())
+    );
+    assert_eq!(
+        pipe.server.pkt_num_spaces[packet::Epoch::Application]
+            .largest_rx_pkt_time,
+        now
+    );
 
     // 0-RTT stream data is readable.
     let mut r = pipe.server.readable();
@@ -9156,9 +9171,12 @@ fn pto_probe_not_stranded_by_earlier_epoch_data(
 
     // The Application probe bypasses cwnd instead of being stranded behind
     // the earlier Handshake data.
-    let (ty, _) = pipe
+    let (ty, ..) = pipe
         .client
-        .send_single(&mut buf, active_pid, false, Instant::now())
+        .send_single(&mut buf, active_pid, false, PacketSend {
+            now: Instant::now(),
+            mode: SendMode::Normal,
+        })
         .unwrap();
     assert_eq!(ty, Type::Short);
     assert_eq!(
@@ -9553,18 +9571,24 @@ fn handshake_packet_type_corruption(
 
     // Client sends Initial packet with ACK.
     let active_pid = pipe.client.paths.get_active_path_id().expect("no active");
-    let (ty, len) = pipe
+    let (ty, len, _) = pipe
         .client
-        .send_single(&mut buf, active_pid, false, Instant::now())
+        .send_single(&mut buf, active_pid, false, PacketSend {
+            now: Instant::now(),
+            mode: SendMode::Normal,
+        })
         .unwrap();
     assert_eq!(ty, Type::Initial);
 
     assert_eq!(pipe.server_recv(&mut buf[..len]), Ok(len));
 
     // Client sends Handshake packet.
-    let (ty, len) = pipe
+    let (ty, len, _) = pipe
         .client
-        .send_single(&mut buf, active_pid, false, Instant::now())
+        .send_single(&mut buf, active_pid, false, PacketSend {
+            now: Instant::now(),
+            mode: SendMode::Normal,
+        })
         .unwrap();
     assert_eq!(ty, Type::Handshake);
 

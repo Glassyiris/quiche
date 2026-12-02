@@ -396,6 +396,7 @@ use debug_panic::debug_panic;
 use std::net::SocketAddr;
 
 use std::num::NonZeroUsize;
+use std::ops::Range;
 
 use std::str::FromStr;
 
@@ -544,6 +545,24 @@ pub struct SendInfo {
     /// [Pacing]: index.html#pacing
     pub at: Instant,
 }
+
+/// Selects which frames may be included in an outgoing datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendMode {
+    /// Send any eligible frames, including application data and PMTU probes.
+    Normal,
+    /// Send protocol control frames, including CRYPTO, while deferring all
+    /// STREAM frames (even FIN-only), DATAGRAMs, PMTU probes and app PINGs.
+    ControlOnly,
+}
+
+#[derive(Clone, Copy)]
+struct PacketSend {
+    now: Instant,
+    mode: SendMode,
+}
+
+type StreamRanges = SmallVec<[(u64, Range<u64>); 2]>;
 
 /// The side of the stream to be shut down.
 ///
@@ -2968,6 +2987,19 @@ impl<F: BufFactory> Connection<F> {
     /// # Ok::<(), quiche::Error>(())
     /// ```
     pub fn recv(&mut self, buf: &mut [u8], info: RecvInfo) -> Result<usize> {
+        self.recv_at(buf, info, Instant::now())
+    }
+
+    /// Processes an incoming UDP datagram using the supplied monotonic time
+    /// for all coalesced packets and any buffered 0-RTT packets processed
+    /// with them. See [`Self::recv`] for buffer and error semantics.
+    ///
+    /// Receive, ACK delay and connection timers use this clock. BBR2 retains
+    /// its own initialization timestamps. Supply nondecreasing times in the
+    /// same clock domain as [`Self::send_on_path_with_meta_at`].
+    pub fn recv_at(
+        &mut self, buf: &mut [u8], info: RecvInfo, now: Instant,
+    ) -> Result<usize> {
         let len = buf.len();
 
         if len == 0 {
@@ -3014,6 +3046,7 @@ impl<F: BufFactory> Connection<F> {
                 &mut buf[len - left..len],
                 &info,
                 recv_pid,
+                now,
             ) {
                 Ok(v) => v,
 
@@ -3044,12 +3077,14 @@ impl<F: BufFactory> Connection<F> {
         // Even though the packet was previously "accepted", it
         // should be safe to forward the error, as it also comes
         // from the `recv()` method.
-        self.process_undecrypted_0rtt_packets()?;
+        self.process_undecrypted_0rtt_packets_at(now)?;
 
         Ok(done)
     }
 
-    fn process_undecrypted_0rtt_packets(&mut self) -> Result<()> {
+    fn process_undecrypted_0rtt_packets_at(
+        &mut self, now: Instant,
+    ) -> Result<()> {
         // Process previously undecryptable 0-RTT packets if the decryption key
         // is now available.
         if self.crypto_ctx[packet::Epoch::Application]
@@ -3058,7 +3093,7 @@ impl<F: BufFactory> Connection<F> {
         {
             while let Some((mut pkt, info)) = self.undecryptable_pkts.pop_front()
             {
-                if let Err(e) = self.recv(&mut pkt, info) {
+                if let Err(e) = self.recv_at(&mut pkt, info, now) {
                     self.undecryptable_pkts.clear();
 
                     return Err(e);
@@ -3109,9 +3144,8 @@ impl<F: BufFactory> Connection<F> {
     /// [`Done`]: enum.Error.html#variant.Done
     fn recv_single(
         &mut self, buf: &mut [u8], info: &RecvInfo, recv_pid: Option<usize>,
+        now: Instant,
     ) -> Result<usize> {
-        let now = Instant::now();
-
         if buf.is_empty() {
             return Err(Error::Done);
         }
@@ -4058,6 +4092,53 @@ impl<F: BufFactory> Connection<F> {
         &mut self, out: &mut [u8], from: Option<SocketAddr>,
         to: Option<SocketAddr>,
     ) -> Result<(usize, SendInfo)> {
+        self.send_on_path_with_meta_at(
+            out,
+            from,
+            to,
+            Instant::now(),
+            SendMode::Normal,
+            |_, _| {},
+        )
+    }
+
+    /// Returns whether closing, handshaking, or a keyed PTO probe on the
+    /// active path warrants attempting a normal send without waiting for data
+    /// pacing. This is not a guarantee that a packet can be written.
+    pub fn has_urgent_send(&self) -> bool {
+        self.local_error.is_some() ||
+            !self.is_established() ||
+            self.paths.get_active().is_ok_and(|p| {
+                packet::Epoch::epochs(
+                    packet::Epoch::Initial..=packet::Epoch::Application,
+                )
+                .iter()
+                .any(|&e| {
+                    self.crypto_ctx[e].crypto_seal.is_some() &&
+                        p.recovery.loss_probes(e) > 0
+                })
+            })
+    }
+
+    /// Writes one UDP datagram using the given frame policy and send time.
+    /// Address selection and pacing information follow [`Self::send_on_path`].
+    ///
+    /// On success, calls `visit_stream` in wire order for every nonempty
+    /// STREAM byte range encoded in the returned datagram, including
+    /// retransmissions. On error there are no callbacks. A callback records
+    /// packet construction, not socket submission or acknowledgement.
+    ///
+    /// Use the same monotonic clock for [`Self::recv_at`] and
+    /// [`Self::on_timeout_at`]. BBR2's initialization timestamps still use
+    /// the system monotonic clock.
+    pub fn send_on_path_with_meta_at<M>(
+        &mut self, out: &mut [u8], from: Option<SocketAddr>,
+        to: Option<SocketAddr>, now: Instant, mode: SendMode,
+        mut visit_stream: M,
+    ) -> Result<(usize, SendInfo)>
+    where
+        M: FnMut(u64, Range<u64>),
+    {
         if out.is_empty() {
             return Err(Error::BufferTooShort);
         }
@@ -4065,8 +4146,6 @@ impl<F: BufFactory> Connection<F> {
         if self.is_closed() || self.is_draining() {
             return Err(Error::Done);
         }
-
-        let now = Instant::now();
 
         if self.local_error.is_none() {
             self.do_handshake(now)?;
@@ -4078,7 +4157,7 @@ impl<F: BufFactory> Connection<F> {
         //
         // We simply fall-through to sending packets, which should
         // take care of terminating the connection as needed.
-        let _ = self.process_undecrypted_0rtt_packets();
+        let _ = self.process_undecrypted_0rtt_packets_at(now);
 
         // There's no point in trying to send a packet if the Initial secrets
         // have not been derived yet, so return early.
@@ -4107,7 +4186,7 @@ impl<F: BufFactory> Connection<F> {
 
         // Increase the maximum datagram size for a PMTUD probe.
         if let Some(pmtud) = send_path.pmtud.as_mut() {
-            if pmtud.should_probe() {
+            if mode == SendMode::Normal && pmtud.should_probe() {
                 let size = if self.handshake_confirmed || self.handshake_completed
                 {
                     pmtud.get_probe_size()
@@ -4128,13 +4207,14 @@ impl<F: BufFactory> Connection<F> {
             left = cmp::min(left, send_path.max_send_bytes);
         }
 
+        let mut datagram_streams = StreamRanges::new();
         // Generate coalesced packets.
         while left > 0 {
-            let (ty, written) = match self.send_single(
+            let (ty, written, ranges) = match self.send_single(
                 &mut out[done..done + left],
                 send_pid,
                 has_initial,
-                now,
+                PacketSend { now, mode },
             ) {
                 Ok(v) => v,
 
@@ -4142,6 +4222,7 @@ impl<F: BufFactory> Connection<F> {
 
                 Err(e) => return Err(e),
             };
+            datagram_streams.extend(ranges);
 
             done += written;
             left -= written;
@@ -4172,7 +4253,9 @@ impl<F: BufFactory> Connection<F> {
         }
 
         if done == 0 {
-            self.last_tx_data = self.tx_data;
+            if mode == SendMode::Normal {
+                self.last_tx_data = self.tx_data;
+            }
 
             return Err(Error::Done);
         }
@@ -4196,13 +4279,16 @@ impl<F: BufFactory> Connection<F> {
             at: send_path.recovery.get_packet_send_time(now),
         };
 
+        for (id, range) in datagram_streams {
+            visit_stream(id, range);
+        }
         Ok((done, info))
     }
 
     fn send_single(
         &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
-        now: Instant,
-    ) -> Result<(Type, usize)> {
+        send: PacketSend,
+    ) -> Result<(Type, usize, StreamRanges)> {
         if out.is_empty() {
             return Err(Error::BufferTooShort);
         }
@@ -4226,7 +4312,7 @@ impl<F: BufFactory> Connection<F> {
                     out,
                     send_pid,
                     has_initial,
-                    now,
+                    send,
                     Type::from_epoch(epoch),
                     true,
                 ) {
@@ -4237,7 +4323,7 @@ impl<F: BufFactory> Connection<F> {
             }
         }
 
-        let pkt_type = self.write_pkt_type(send_pid)?;
+        let pkt_type = self.write_pkt_type(send_pid, send.mode)?;
         let epoch = pkt_type.to_epoch()?;
         let send_path = self.paths.get(send_pid)?;
 
@@ -4254,7 +4340,7 @@ impl<F: BufFactory> Connection<F> {
             out,
             send_pid,
             has_initial,
-            now,
+            send,
             pkt_type,
             bypass_cwnd,
         )
@@ -4262,15 +4348,17 @@ impl<F: BufFactory> Connection<F> {
 
     fn send_single_for_type(
         &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
-        now: Instant, pkt_type: Type, bypass_cwnd: bool,
-    ) -> Result<(Type, usize)> {
+        send: PacketSend, pkt_type: Type, bypass_cwnd: bool,
+    ) -> Result<(Type, usize, StreamRanges)> {
+        let PacketSend { now, mode } = send;
+        let allow_data = mode == SendMode::Normal;
         let is_closing = self.local_error.is_some();
 
         let out_len = out.len();
 
         let mut b = octets::OctetsMut::with_slice(out);
 
-        let max_dgram_len = if !self.dgram_send_queue.is_empty() {
+        let max_dgram_len = if allow_data && !self.dgram_send_queue.is_empty() {
             self.dgram_max_writable_len()
         } else {
             None
@@ -4534,7 +4622,8 @@ impl<F: BufFactory> Connection<F> {
         #[cfg(debug_assertions)]
         self.streams.debug_check_tx_buffered_consistency();
 
-        let is_app_limited = self.delivery_rate_check_if_app_limited();
+        let is_app_limited =
+            allow_data && self.delivery_rate_check_if_app_limited();
         let n_paths = self.paths.len();
         let path = self.paths.get_mut(send_pid)?;
         let flow_control = &mut self.flow_control;
@@ -4641,12 +4730,15 @@ impl<F: BufFactory> Connection<F> {
                 // This usually happens when we try to send a new packet but
                 // failed because cwnd is almost full. In such case app_limited
                 // is set to false here to make cwnd grow when ACK is received.
-                path.recovery.update_app_limited(false);
+                if allow_data {
+                    path.recovery.update_app_limited(false);
+                }
                 return Err(Error::Done);
             },
         }
 
         let mut frames: SmallVec<[frame::Frame; 1]> = SmallVec::new();
+        let mut stream_ranges = StreamRanges::new();
 
         let mut ack_eliciting = false;
         let mut in_flight = false;
@@ -4704,7 +4796,8 @@ impl<F: BufFactory> Connection<F> {
             path.active()
         {
             #[cfg(not(feature = "fuzzing"))]
-            let ack_delay = pkt_space.largest_rx_pkt_time.elapsed();
+            let ack_delay =
+                now.saturating_duration_since(pkt_space.largest_rx_pkt_time);
 
             #[cfg(not(feature = "fuzzing"))]
             let ack_delay = ack_delay.as_micros() as u64 /
@@ -4746,7 +4839,9 @@ impl<F: BufFactory> Connection<F> {
         // Make sure there is enough space for the minimum payload length.
         // ACK frames are always longer than that.
         if frames.is_empty() && left < PAYLOAD_MIN_LEN {
-            path.recovery.update_app_limited(false);
+            if allow_data {
+                path.recovery.update_app_limited(false);
+            }
             return Err(Error::Done);
         }
 
@@ -4762,13 +4857,14 @@ impl<F: BufFactory> Connection<F> {
             // Generate PMTUD probes only after handshake confirmation to avoid
             // interference from anti-amplification limits.
             if let Ok(active_path) = self.paths.get_active_mut() {
-                let should_probe_pmtu = active_path.should_send_pmtu_probe(
-                    self.handshake_confirmed,
-                    self.handshake_completed,
-                    out_len,
-                    is_closing,
-                    frames.is_empty(),
-                );
+                let should_probe_pmtu = allow_data &&
+                    active_path.should_send_pmtu_probe(
+                        self.handshake_confirmed,
+                        self.handshake_completed,
+                        out_len,
+                        is_closing,
+                        frames.is_empty(),
+                    );
 
                 if should_probe_pmtu {
                     if let Some(pmtud) = active_path.pmtud.as_mut() {
@@ -5253,7 +5349,7 @@ impl<F: BufFactory> Connection<F> {
         // to the other type in order not to waste this function call.
         let mut dgram_emitted = false;
         let dgrams_to_emit = max_dgram_len.is_some();
-        let stream_to_emit = self.streams.has_flushable();
+        let stream_to_emit = allow_data && self.streams.has_flushable();
 
         let mut do_dgram = self.emit_dgram && dgrams_to_emit;
         let do_stream = !self.emit_dgram && stream_to_emit;
@@ -5345,7 +5441,8 @@ impl<F: BufFactory> Connection<F> {
         }
 
         // Create a single STREAM frame for the first stream that is flushable.
-        if (pkt_type == Type::Short || pkt_type == Type::ZeroRTT) &&
+        if allow_data &&
+            (pkt_type == Type::Short || pkt_type == Type::ZeroRTT) &&
             !is_closing &&
             path.active() &&
             !dgram_emitted
@@ -5445,6 +5542,12 @@ impl<F: BufFactory> Connection<F> {
                 };
 
                 if push_frame_to_pkt!(b, frames, frame, left) {
+                    if len > 0 {
+                        stream_ranges.push((
+                            stream_id,
+                            stream_off..stream_off + len as u64,
+                        ));
+                    }
                     ack_eliciting = true;
                     in_flight = true;
                     has_data = true;
@@ -5474,14 +5577,16 @@ impl<F: BufFactory> Connection<F> {
         }
 
         // Alternate trying to send DATAGRAMs next time.
-        self.emit_dgram = !dgram_emitted;
+        if allow_data {
+            self.emit_dgram = !dgram_emitted;
+        }
 
         // If no other ack-eliciting frame is sent, include a PING frame
         // - if PTO probe needed; OR
         // - if we've sent too many non ack-eliciting packets without having
         // sent an ACK eliciting one; OR
         // - the application requested an ack-eliciting frame be sent.
-        if (ack_elicit_required || path.needs_ack_eliciting) &&
+        if (ack_elicit_required || (allow_data && path.needs_ack_eliciting)) &&
             !ack_eliciting &&
             left >= 1 &&
             !is_closing
@@ -5494,13 +5599,9 @@ impl<F: BufFactory> Connection<F> {
             }
         }
 
-        if ack_eliciting && !is_pmtud_probe {
-            path.needs_ack_eliciting = false;
-            path.recovery.ping_sent(epoch);
-        }
-
         // Pending stream data means the sender is size-, not app-limited.
-        if !has_data &&
+        if allow_data &&
+            !has_data &&
             !stream_data_skipped &&
             !dgram_emitted &&
             send_limit_from_cwnd > LEGACY_APP_LIMITED_BYTE_THRESHOLD
@@ -5511,7 +5612,9 @@ impl<F: BufFactory> Connection<F> {
         if frames.is_empty() {
             // When we reach this point we are not able to write more, so set
             // app_limited to false.
-            path.recovery.update_app_limited(false);
+            if allow_data {
+                path.recovery.update_app_limited(false);
+            }
             return Err(Error::Done);
         }
 
@@ -5665,6 +5768,11 @@ impl<F: BufFactory> Connection<F> {
         self.on_packet_sent(send_pid, sent_pkt, epoch, handshake_status, now)?;
 
         let path = self.paths.get_mut(send_pid)?;
+        if ack_eliciting && !is_pmtud_probe {
+            path.needs_ack_eliciting = false;
+            path.recovery.ping_sent(epoch);
+        }
+
         qlog_with_type!(QLOG_METRICS, self.qlog, q, {
             path.recovery.maybe_qlog(q, now);
         });
@@ -5679,7 +5787,9 @@ impl<F: BufFactory> Connection<F> {
         path.sent_count += 1;
         path.sent_bytes += written as u64;
 
-        if self.dgram_send_queue.byte_size() > path.recovery.cwnd_available() {
+        if allow_data &&
+            self.dgram_send_queue.byte_size() > path.recovery.cwnd_available()
+        {
             path.recovery.update_app_limited(false);
         }
 
@@ -5711,7 +5821,7 @@ impl<F: BufFactory> Connection<F> {
             self.ack_eliciting_sent = true;
         }
 
-        Ok((pkt_type, written))
+        Ok((pkt_type, written, stream_ranges))
     }
 
     fn on_packet_sent(
@@ -6565,6 +6675,18 @@ impl<F: BufFactory> Connection<F> {
         Err(Error::InvalidStreamState(stream_id))
     }
 
+    /// Returns the offset after the last byte buffered for sending on an
+    /// existing stream. This neither creates the stream nor reports progress
+    /// on the wire. Returns [`Error::InvalidStreamState`] for an unknown ID.
+    pub fn stream_send_offset(&self, stream_id: u64) -> Result<u64> {
+        Ok(self
+            .streams
+            .get(stream_id)
+            .ok_or(Error::InvalidStreamState(stream_id))?
+            .send
+            .off_back())
+    }
+
     /// Returns the next stream that has data to read.
     ///
     /// Note that once returned by this method, a stream ID will not be returned
@@ -7285,8 +7407,13 @@ impl<F: BufFactory> Connection<F> {
     ///
     /// If no timeout has occurred it does nothing.
     pub fn on_timeout(&mut self) {
-        let now = Instant::now();
+        self.on_timeout_at(Instant::now());
+    }
 
+    /// Processes idle, draining, key-update and loss recovery timers (including
+    /// PTO) at the given monotonic time. Use [`Self::timeout_instant`] to find
+    /// the next deadline, in the same clock domain as [`Self::recv_at`].
+    pub fn on_timeout_at(&mut self, now: Instant) {
         if let Some(draining_timer) = self.draining_timer {
             if draining_timer <= now {
                 trace!("{} draining timeout expired", self.trace_id);
@@ -8451,7 +8578,7 @@ impl<F: BufFactory> Connection<F> {
     }
 
     /// Selects the packet type for the next outgoing packet.
-    fn write_pkt_type(&self, send_pid: usize) -> Result<Type> {
+    fn write_pkt_type(&self, send_pid: usize, mode: SendMode) -> Result<Type> {
         // On error send packet in the latest epoch available, but only send
         // 1-RTT ones when the handshake is completed.
         if self
@@ -8496,6 +8623,7 @@ impl<F: BufFactory> Connection<F> {
             return Ok(Type::Short);
         }
 
+        let send_path = self.paths.get(send_pid)?;
         for &epoch in packet::Epoch::epochs(
             packet::Epoch::Initial..=packet::Epoch::Application,
         ) {
@@ -8519,15 +8647,20 @@ impl<F: BufFactory> Connection<F> {
                 }
 
                 // We need to send PTO probe packets.
-                if p.recovery.loss_probes(epoch) > 0 {
+                if mode == SendMode::Normal && p.recovery.loss_probes(epoch) > 0 {
                     return Ok(Type::from_epoch(epoch));
                 }
+            }
+            if mode == SendMode::ControlOnly &&
+                send_path.recovery.should_elicit_ack(epoch)
+            {
+                return Ok(Type::from_epoch(epoch));
             }
         }
 
         // If there are flushable, almost full or blocked streams, use the
         // Application epoch.
-        let send_path = self.paths.get(send_pid)?;
+        let allow_data = mode == SendMode::Normal;
         if (self.is_established() || self.is_in_early_data()) &&
             (self.should_send_handshake_done() ||
                 self.flow_control.should_update_max_data() ||
@@ -8537,7 +8670,7 @@ impl<F: BufFactory> Connection<F> {
                     .has_pending_stream_blocked_frame() ||
                 self.streams_blocked_uni_state
                     .has_pending_stream_blocked_frame() ||
-                self.dgram_send_queue.has_pending() ||
+                (allow_data && self.dgram_send_queue.has_pending()) ||
                 self.local_error
                     .as_ref()
                     .is_some_and(|conn_err| conn_err.is_app) ||
@@ -8545,18 +8678,18 @@ impl<F: BufFactory> Connection<F> {
                 self.streams.should_update_max_streams_bidi() ||
                 self.should_send_max_streams_uni ||
                 self.streams.should_update_max_streams_uni() ||
-                self.streams.has_flushable() ||
+                (allow_data && self.streams.has_flushable()) ||
                 self.streams.has_almost_full() ||
                 self.streams.has_blocked() ||
                 self.streams.has_reset() ||
                 self.streams.has_stopped() ||
                 self.ids.has_new_scids() ||
                 self.ids.has_retire_dcids() ||
-                send_path
-                    .pmtud
-                    .as_ref()
-                    .is_some_and(|pmtud| pmtud.should_probe()) ||
-                send_path.needs_ack_eliciting ||
+                (allow_data &&
+                    (send_path.needs_ack_eliciting ||
+                        send_path.pmtud.as_ref().is_some_and(
+                            |pmtud| pmtud.should_probe(),
+                        ))) ||
                 send_path.probing_required())
         {
             // Only clients can send 0-RTT packets.
