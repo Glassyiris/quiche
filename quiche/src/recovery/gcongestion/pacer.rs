@@ -93,11 +93,11 @@ pub struct Pacer {
 }
 
 impl Pacer {
-    /// Creates a pacer with an optional rate limit and idle burst allowance.
+    /// Creates a pacer with the sender's idle burst allowance.
     pub(crate) fn new(
         enabled: bool, sender: GccSender, max_pacing_rate: Option<Bandwidth>,
-        initial_burst_size: usize,
     ) -> Self {
+        let initial_burst_size = sender.initial_burst_size();
         Pacer {
             enabled,
             sender,

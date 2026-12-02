@@ -101,6 +101,64 @@ fn control_only_full_duplex() {
 }
 
 #[test]
+fn control_only_ack_ignores_future_data_pacing_deadline() {
+    let mut cfg = Pipe::default_config("brutal").unwrap();
+    cfg.set_brutal_rate_bps(800_000);
+    let mut p = Pipe::with_config(&mut cfg).unwrap();
+    p.handshake().unwrap();
+    p.advance().unwrap();
+    let now = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0; 1200];
+    p.client.stream_send(0, b"paced", false).unwrap();
+    let (_, data) = p
+        .client
+        .send_on_path_with_meta_at(
+            &mut buf,
+            None,
+            None,
+            now,
+            SendMode::Normal,
+            |_, _| {},
+        )
+        .unwrap();
+    assert!(data.at > now);
+    p.client.stream_send(0, b"queued", false).unwrap();
+    p.server.send_ack_eliciting().unwrap();
+    let (n, _) = send(&mut p.server, &mut buf, now, SendMode::Normal).unwrap();
+    p.client
+        .recv_at(
+            &mut buf[..n],
+            RecvInfo {
+                from: Pipe::server_addr(),
+                to: Pipe::client_addr(),
+            },
+            now,
+        )
+        .unwrap();
+    let (n, ack) = p
+        .client
+        .send_on_path_with_meta_at(
+            &mut buf,
+            None,
+            None,
+            now,
+            SendMode::ControlOnly,
+            |_, _| panic!("unexpected STREAM"),
+        )
+        .unwrap();
+    let frames = test_utils::decode_pkt(&mut p.server, &mut buf[..n]).unwrap();
+    assert!(
+        matches!(frames.as_slice(), [Frame::ACK { .. }]),
+        "{frames:?}"
+    );
+    assert_eq!(ack.at, now);
+    assert_eq!(
+        p.client.get_next_release_time().unwrap().time(now),
+        Some(data.at)
+    );
+}
+
+#[test]
 fn control_only_requeues_ack_declared_stream_loss() {
     let mut p = Pipe::new("cubic").unwrap();
     p.handshake().unwrap();

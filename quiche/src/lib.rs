@@ -4278,7 +4278,10 @@ impl<F: BufFactory> Connection<F> {
             from: send_path.local_addr(),
             to: send_path.peer_addr(),
 
-            at: send_path.recovery.get_packet_send_time(now),
+            at: match mode {
+                SendMode::Normal => send_path.recovery.get_packet_send_time(now),
+                SendMode::ControlOnly => now,
+            },
         };
 
         for (id, range) in datagram_streams {
@@ -5125,9 +5128,11 @@ impl<F: BufFactory> Connection<F> {
 
                     // Make sure the connection window always has some
                     // room compared to the stream window.
-                    flow_control.ensure_window_lower_bound(
+                    if flow_control.ensure_window_lower_bound(
                         (recv_win as f64 * CONNECTION_WINDOW_FACTOR) as u64,
-                    );
+                    ) {
+                        self.should_send_max_data = true;
+                    }
                 }
             }
 

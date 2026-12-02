@@ -527,7 +527,6 @@ impl GRecovery {
             )),
             _ => return None,
         };
-        let initial_burst_size = cc.initial_burst_size();
 
         Some(Self {
             epochs: Default::default(),
@@ -563,7 +562,6 @@ impl GRecovery {
                 recovery_config
                     .max_pacing_rate
                     .map(Bandwidth::from_mbits_per_second),
-                initial_burst_size,
             ),
 
             newly_acked: Vec::new(),

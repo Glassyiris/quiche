@@ -581,8 +581,11 @@ impl BBRv2NetworkModel {
             return false;
         }
 
-        if congestion_event.event_time <
-            self.min_rtt_filter.min_rtt_timestamp + params.probe_rtt_period
+        if self
+            .min_rtt_filter
+            .min_rtt_timestamp
+            .checked_add(params.probe_rtt_period)
+            .is_none_or(|expiry| congestion_event.event_time < expiry)
         {
             return false;
         }

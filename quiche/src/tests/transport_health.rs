@@ -279,6 +279,37 @@ fn advertise_window_floors() {
 }
 
 #[test]
+fn stream_floor_coupled_conn_bump_advertises_max_data() {
+    let mut cfg = Pipe::default_config("cubic").unwrap();
+    cfg.set_initial_max_stream_data_bidi_remote(20);
+    let mut p = Pipe::with_config(&mut cfg).unwrap();
+    p.handshake().unwrap();
+    p.server.stream_send(1, b"x", false).unwrap();
+    p.advance().unwrap();
+    assert_eq!(p.client.flow_control_stats().max_stream_rx_window, 20);
+    p.client.ensure_recv_window_lower_bound(0, 24);
+    assert_eq!(p.client.flow_control_stats().rx_max_data, 30);
+    assert_eq!(p.server.flow_control_stats().tx_max_data, 30);
+    let mut buf = [0; 1200];
+    let (n, _) = p
+        .client
+        .send_on_path_with_meta_at(
+            &mut buf,
+            None,
+            None,
+            Instant::now(),
+            SendMode::ControlOnly,
+            |_, _| {},
+        )
+        .unwrap();
+    p.server_recv(&mut buf[..n]).unwrap();
+    assert_eq!(p.server.flow_control_stats().tx_max_data, 36);
+    p.client.ensure_recv_window_lower_bound(36, 0);
+    assert_eq!(p.client.flow_control_stats().rx_max_data, 36);
+    assert_eq!(control_frames(&mut p), Err(Error::Done));
+}
+
+#[test]
 fn zero_capacity_is_not_an_eviction() {
     let mut cfg = Pipe::default_config("cubic").unwrap();
     cfg.enable_dgram(true, 0, 2);

@@ -206,7 +206,12 @@ impl RecvBuf {
                 self.data.insert(end, buf);
                 if let Some(limit) = self.max_chunks {
                     if self.data.len() > limit.get() {
-                        self.defragment();
+                        self.defragment(false);
+                        if self.data.len() > limit.get() {
+                            // Copy retained chunks only if it could avoid
+                            // rejection.
+                            self.defragment(true);
+                        }
                         if self.data.len() > limit.get() {
                             // One insertion exceeded the limit, so no pair
                             // merged and the offending key is still intact.
@@ -228,7 +233,7 @@ impl RecvBuf {
         Ok(())
     }
 
-    fn defragment(&mut self) {
+    fn defragment(&mut self, force: bool) {
         let mut chunks = std::mem::take(&mut self.data).into_values().peekable();
         // Reuse scratch only for actual merges. Isolated chunks, including a
         // lone reset/FIN sentinel, keep their original allocation.
@@ -237,10 +242,13 @@ impl RecvBuf {
             let mut chunk = chunks.next()?;
             let start = chunk.off();
             let mut end = chunk.max_off();
-            if !chunk.is_empty() && chunk.len() < RETAIN_CHUNK_THRESHOLD {
+            if !chunk.is_empty() &&
+                (force || chunk.len() < RETAIN_CHUNK_THRESHOLD)
+            {
                 while !chunk.fin() {
                     let Some(next) = chunks.next_if(|n| {
                         !n.is_empty() &&
+                            (force || n.len() < RETAIN_CHUNK_THRESHOLD) &&
                             n.off() == end &&
                             n.max_off() - start <= COMPACT_CHUNK_SIZE as u64
                     }) else {
@@ -257,15 +265,6 @@ impl RecvBuf {
                     chunk = RangeBuf::from(&merged, start, chunk.fin());
                     merged.clear();
                 }
-            }
-            // Fold an adjacent empty FIN before yielding the preceding entry:
-            // both would have the same map key. Never fold across a gap.
-            if !chunk.is_empty() &&
-                chunks
-                    .next_if(|n| n.is_empty() && n.fin() && n.off() == end)
-                    .is_some()
-            {
-                chunk.fin = true;
             }
             Some((end, chunk))
         })
@@ -572,14 +571,14 @@ mod tests {
         let fin = || RangeBuf::from(b"", bytes.len() as u64, true);
         if fin_first {
             recv.write(fin()).unwrap();
-            recv.defragment();
+            recv.defragment(false);
             assert!(!recv.ready());
         }
         recv.write(RangeBuf::from(&bytes, 0, false)).unwrap();
         if !fin_first {
             recv.write(fin()).unwrap();
         }
-        recv.defragment();
+        recv.defragment(false);
         let mut out = vec![0; bytes.len()];
         assert_eq!(recv.emit(&mut out), Ok((bytes.len(), true)));
         assert_eq!(out, bytes);
@@ -596,6 +595,38 @@ mod tests {
         recv.write(RangeBuf::from(b"g", 6, true)).unwrap();
         assert_eq!(recv.emit(&mut out), Ok((5, true)));
         assert_eq!(&out, b"cdefg");
+    }
+
+    #[test]
+    fn compact_preserves_retained_chunk_after_gap_fill() {
+        let mut recv = limited_recv(3);
+        let payload = vec![42; RETAIN_CHUNK_THRESHOLD];
+        let retained = RangeBuf::from(&payload, 1, false);
+        let end = retained.max_off();
+        recv.write(retained.clone()).unwrap();
+        // Merging the two small suffixes makes enough room for the prefix.
+        recv.write(RangeBuf::from(b"x", end + 1, false)).unwrap();
+        recv.write(RangeBuf::from(b"y", end + 2, false)).unwrap();
+        recv.write(RangeBuf::from(b"p", 0, false)).unwrap();
+        assert_eq!(recv.data[&end].as_ptr(), retained.as_ptr());
+        let mut out = vec![0; end as usize];
+        assert_eq!(recv.emit(&mut out), Ok((end as usize, false)));
+        assert_eq!(out[0], b'p');
+        assert_eq!(&out[1..], payload);
+    }
+
+    #[test]
+    fn compact_forces_contiguous_chunks_before_rejecting() {
+        let mut recv = limited_recv(1);
+        let payload = vec![42; RETAIN_CHUNK_THRESHOLD];
+        recv.write(RangeBuf::from(&payload, 0, false)).unwrap();
+        recv.write(RangeBuf::from(b"z", payload.len() as u64, true))
+            .unwrap();
+        assert_eq!(recv.data.len(), 1);
+        let mut out = vec![0; payload.len() + 1];
+        assert_eq!(recv.emit(&mut out), Ok((payload.len() + 1, true)));
+        assert_eq!(&out[..payload.len()], payload);
+        assert_eq!(out[payload.len()], b'z');
     }
 
     #[test]
@@ -657,7 +688,7 @@ mod tests {
         assert_eq!(recv.emit(&mut out), Ok((3, false)));
         assert_eq!(&out, b"xyx");
         recv.reset(42, 2050).unwrap();
-        recv.defragment();
+        recv.defragment(false);
         assert_eq!(recv.emit(&mut out), Err(Error::StreamReset(42)));
         assert_eq!(recv.emit(&mut out), Err(Error::Done));
     }

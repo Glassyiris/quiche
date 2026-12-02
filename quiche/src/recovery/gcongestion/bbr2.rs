@@ -936,6 +936,21 @@ mod tests {
     }
 
     #[test]
+    fn probe_rtt_unrepresentable_deadline_does_not_expire() {
+        let params = DEFAULT_PARAMS.with_overrides(&BbrParams {
+            probe_rtt_period: Some(Duration::MAX),
+            ..Default::default()
+        });
+        let rtt = Duration::from_millis(100);
+        let mut model = BBRv2NetworkModel::new(&params, rtt);
+        let start = model.min_rtt_timestamp();
+        let mut event = BBRv2CongestionEvent::new(start + rtt, 12_000, 0, false);
+        event.sample_min_rtt = Some(rtt);
+        assert!(!model.maybe_expire_min_rtt(&event, &params));
+        assert_eq!(model.min_rtt_timestamp(), start);
+    }
+
+    #[test]
     fn bbr_custom_beta_loss_response() {
         let params = DEFAULT_PARAMS.with_overrides(&BbrParams {
             beta: Some(0.25),
