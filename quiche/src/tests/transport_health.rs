@@ -107,6 +107,30 @@ fn multi_packet_ack_counts(#[values("cubic", "bbr2_gcongestion")] cc: &str) {
     }
 }
 
+#[test]
+fn pure_close_packets_do_not_count_as_ack_eliciting() {
+    for app in [false, true] {
+        let mut p = Pipe::new("cubic").unwrap();
+        p.handshake().unwrap();
+        p.advance().unwrap();
+        let pid = p.client.paths.get_active_path_id().unwrap();
+        let before = path(&p.client, pid);
+        p.client.close(app, 0, b"done").unwrap();
+        let mut buf = [0; 1200];
+        let (n, _) = p.client.send(&mut buf).unwrap();
+        let frames =
+            test_utils::decode_pkt(&mut p.server, &mut buf[..n]).unwrap();
+        assert!(matches!(
+            (app, frames.as_slice()),
+            (true, [Frame::ApplicationClose { .. }]) |
+                (false, [Frame::ConnectionClose { .. }])
+        ));
+        let after = path(&p.client, pid);
+        assert_eq!(after.sent, before.sent + 1);
+        assert_eq!(after.sent_ack_eliciting, before.sent_ack_eliciting);
+    }
+}
+
 #[rstest]
 fn loss_batches_and_probes(
     #[values("cubic", "bbr2_gcongestion")] cc: &str,

@@ -63,10 +63,7 @@ impl GccSender {
     pub(super) fn initial_burst_size(&self) -> usize {
         match self {
             Self::Bbr2(_) => INITIAL_UNPACED_BURST,
-            // These tokens precede the first packet charged by lumpy pacing.
-            Self::Brutal(b) => usize::from(
-                b.max_bandwidth() >= Bandwidth::from_mbits_per_second(10),
-            ),
+            Self::Brutal(_) => 0,
         }
     }
 }

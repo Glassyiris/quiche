@@ -281,6 +281,7 @@ pub struct BbrParams {
     pub probe_rtt_period: Option<Duration>,
 
     /// Fraction of estimated BDP to keep in flight in ProbeRTT (default 0.5).
+    /// Recommended range: `(0, 1]`.
     pub probe_rtt_inflight_target_bdp_fraction: Option<f32>,
 
     /// Whether quiescence can postpone unnecessary ProbeRTT (default true).
@@ -291,10 +292,11 @@ pub struct BbrParams {
 
     /// Fraction removed in a loss response. The retained fraction is
     /// `1.0 - beta`: the default of 0.3 retains 0.7 times the previous bound.
+    /// Recommended range: `(0, 1)`.
     pub beta: Option<f32>,
 
     /// Fraction reserved as headroom below the in-flight upper bound
-    /// (default 0.15).
+    /// (default 0.15). Recommended range: `[0, 1)`.
     pub inflight_hi_headroom: Option<f32>,
 
     /// Congestion window ceiling in packets. An explicit ceiling is at least

@@ -159,6 +159,63 @@ fn control_only_ack_ignores_future_data_pacing_deadline() {
 }
 
 #[test]
+fn normal_urgent_close_and_pto_ignore_future_data_pacing_deadline() {
+    let mut cfg = Pipe::default_config("brutal").unwrap();
+    cfg.set_brutal_rate_bps(800_000);
+    let mut p = Pipe::with_config(&mut cfg).unwrap();
+    p.handshake().unwrap();
+    p.advance().unwrap();
+    let now = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0; 1200];
+    let normal = |conn: &mut Connection, buf: &mut [u8]| {
+        conn.send_on_path_with_meta_at(
+            buf,
+            None,
+            None,
+            now,
+            SendMode::Normal,
+            |_, _| {},
+        )
+        .unwrap()
+    };
+    p.client.stream_send(0, b"paced", false).unwrap();
+    let (_, data) = normal(&mut p.client, &mut buf);
+    assert!(data.at > now);
+    p.client
+        .paths
+        .get_active_mut()
+        .unwrap()
+        .recovery
+        .inc_loss_probes(packet::Epoch::Application);
+    let (n, probe) = normal(&mut p.client, &mut buf);
+    let frames = test_utils::decode_pkt(&mut p.server, &mut buf[..n]).unwrap();
+    assert!(frames.iter().any(|f| matches!(f, Frame::Ping { .. })));
+    assert_eq!(probe.at, now);
+
+    p.client.close(false, 0, b"done").unwrap();
+    let (n, close) = normal(&mut p.client, &mut buf);
+    let frames = test_utils::decode_pkt(&mut p.server, &mut buf[..n]).unwrap();
+    assert!(frames
+        .iter()
+        .any(|f| matches!(f, Frame::ConnectionClose { .. })));
+    assert_eq!(close.at, now);
+    assert!(p.client.is_draining());
+    assert!(!p.client.has_urgent_send());
+    assert_eq!(
+        p.client.get_next_release_time().unwrap().time(now),
+        Some(data.at)
+    );
+
+    let mut fresh = Pipe::with_config(&mut cfg).unwrap();
+    let (_, initial) = normal(&mut fresh.client, &mut buf);
+    assert_eq!(initial.at, now);
+    assert!(!fresh.client.is_established());
+    fresh.client.on_timeout_at(fresh.client.idle_timer.unwrap());
+    assert!(fresh.client.is_closed());
+    assert!(!fresh.client.has_urgent_send());
+}
+
+#[test]
 fn control_only_requeues_ack_declared_stream_loss() {
     let mut p = Pipe::new("cubic").unwrap();
     p.handshake().unwrap();

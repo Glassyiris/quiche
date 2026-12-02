@@ -442,12 +442,16 @@ impl<T: Ord + Clone + Copy + From<u8>> Limits<T> {
 // The usual rate calculation fits a window in u64 nano-bits. An explicitly
 // configured multi-GiB window may not, even when the final rate fits.
 fn window_bandwidth(bytes: usize, rtt: Duration) -> Bandwidth {
-    if bytes as u64 <= u64::MAX / 8_000_000_000 {
+    if bytes == 0 {
+        return Bandwidth::zero();
+    }
+    let nanos = rtt.as_nanos().max(1);
+    if bytes as u64 <= u64::MAX / 8_000_000_000 && nanos <= u128::from(u64::MAX) {
         return Bandwidth::from_bytes_and_time_delta(bytes, rtt);
     }
-    let bytes_per_sec = bytes as u128 * 1_000_000_000 / rtt.as_nanos().max(1);
+    let bytes_per_sec = (bytes as u128 * 1_000_000_000) / nanos;
     Bandwidth::from_bytes_per_second(
-        bytes_per_sec.min(u128::from(u64::MAX / 8)) as u64
+        bytes_per_sec.clamp(1, u128::from(u64::MAX / 8)) as u64,
     )
 }
 
@@ -878,6 +882,14 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn window_bandwidth_at_extreme_rtt() {
+        let floor = Bandwidth::from_bytes_per_second(1);
+        assert_eq!(window_bandwidth(0, Duration::MAX), Bandwidth::zero());
+        assert_eq!(window_bandwidth(1200, Duration::MAX), floor);
+        assert_eq!(window_bandwidth(usize::MAX, Duration::MAX), floor);
+    }
 
     #[rstest]
     #[case::explicit(Some(100), 120_000)]

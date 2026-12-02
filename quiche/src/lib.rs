@@ -1325,8 +1325,11 @@ impl Config {
     /// Limits the number of buffered receive chunks per application stream.
     ///
     /// When an insertion exceeds the limit, adjacent unread chunks are
-    /// compacted. If the chunks still do not fit, receiving the stream data
-    /// fails with [`Error::FlowControl`]. TLS CRYPTO streams are unaffected.
+    /// merged into chunks of up to 64 KiB in a linear pass. This bounds
+    /// the chunk count, not the amortized cost of repeated compaction.
+    /// Budget at least one chunk per 64 KiB of maximum stream window;
+    /// gaps can exhaust the limit sooner. If the chunks still do not fit,
+    /// receiving fails with [`Error::FlowControl`]. TLS CRYPTO is unaffected.
     /// The default is `None`, which disables the limit and compaction.
     pub fn set_max_recv_buf_chunks(&mut self, v: Option<NonZeroUsize>) {
         self.max_recv_buf_chunks = v;
@@ -4102,26 +4105,35 @@ impl<F: BufFactory> Connection<F> {
 
     /// Returns whether closing, handshaking, or a keyed PTO probe on the
     /// active path warrants attempting a normal send without waiting for data
-    /// pacing. This is not a guarantee that a packet can be written.
+    /// pacing. Closed or draining connections return `false`. A `true`
+    /// result does not guarantee that a packet can be written.
     pub fn has_urgent_send(&self) -> bool {
+        if self.is_closed() || self.is_draining() {
+            return false;
+        }
+
         self.local_error.is_some() ||
             !self.is_established() ||
-            self.paths.get_active().is_ok_and(|p| {
-                packet::Epoch::epochs(
-                    packet::Epoch::Initial..=packet::Epoch::Application,
-                )
-                .iter()
-                .any(|&e| {
-                    self.crypto_ctx[e].crypto_seal.is_some() &&
-                        p.recovery.loss_probes(e) > 0
-                })
+            self.paths
+                .get_active()
+                .is_ok_and(|p| self.has_keyed_loss_probes(p))
+    }
+
+    fn has_keyed_loss_probes(&self, path: &path::Path) -> bool {
+        packet::Epoch::epochs(packet::Epoch::Initial..=packet::Epoch::Application)
+            .iter()
+            .any(|&e| {
+                self.crypto_ctx[e].crypto_seal.is_some() &&
+                    path.recovery.loss_probes(e) > 0
             })
     }
 
     /// Writes one UDP datagram using the given frame policy and send time.
     /// Address selection follows [`Self::send_on_path`]. With
     /// [`SendMode::ControlOnly`], the `at` field of [`SendInfo`] is `now`,
-    /// not the data pacer's release time.
+    /// not the data pacer's release time. Normal sends also use `now` for
+    /// closing, keyed PTO probes and datagrams carrying Initial or Handshake
+    /// packets.
     ///
     /// On success, calls `visit_stream` in wire order for every nonempty
     /// STREAM byte range encoded in the returned datagram, including
@@ -4207,6 +4219,10 @@ impl<F: BufFactory> Connection<F> {
             left = cmp::min(left, send_path.max_send_bytes);
         }
 
+        // Sending can consume the last probe or enter draining.
+        let mut urgent_send = mode == SendMode::ControlOnly ||
+            self.local_error.is_some() ||
+            self.has_keyed_loss_probes(self.paths.get(send_pid)?);
         let mut datagram_streams = StreamRanges::new();
         // Generate coalesced packets.
         while left > 0 {
@@ -4227,6 +4243,7 @@ impl<F: BufFactory> Connection<F> {
             done += written;
             left -= written;
 
+            urgent_send |= matches!(ty, Type::Initial | Type::Handshake);
             match ty {
                 Type::Initial => has_initial = true,
 
@@ -4276,9 +4293,10 @@ impl<F: BufFactory> Connection<F> {
             from: send_path.local_addr(),
             to: send_path.peer_addr(),
 
-            at: match mode {
-                SendMode::Normal => send_path.recovery.get_packet_send_time(now),
-                SendMode::ControlOnly => now,
+            at: if urgent_send {
+                now
+            } else {
+                send_path.recovery.get_packet_send_time(now)
             },
         };
 
@@ -5740,6 +5758,7 @@ impl<F: BufFactory> Connection<F> {
             has_data
         };
 
+        let wire_ack_eliciting = frames.iter().any(frame::Frame::ack_eliciting);
         let sent_pkt = recovery::Sent {
             pkt_num: pn,
             frames,
@@ -5793,7 +5812,7 @@ impl<F: BufFactory> Connection<F> {
         self.sent_bytes += written as u64;
         path.sent_count += 1;
         path.sent_bytes += written as u64;
-        path.sent_ack_eliciting += u64::from(ack_eliciting);
+        path.sent_ack_eliciting += u64::from(wire_ack_eliciting);
         path.sent_pmtud_probes += u64::from(is_pmtud_probe);
 
         if allow_data &&

@@ -1386,24 +1386,22 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::below_lumpy(800_000, 0, 1, 12_000)]
-    #[case::lumpy_boundary(1_200_000, 0, 2, 8_000)]
-    #[case::five_mbps(5_000_000, 0, 2, 1_920)]
-    #[case::ten_mbps(10_000_000, 1, 2, 960)]
+    #[case::below_lumpy(800_000, 1, 12_000)]
+    #[case::lumpy_boundary(1_200_000, 2, 8_000)]
+    #[case::five_mbps(5_000_000, 2, 1_920)]
+    #[case::ten_mbps(10_000_000, 2, 960)]
     fn brutal_idle_release(
-        #[case] bps: u64, #[case] free: usize, #[case] charged: usize,
-        #[case] interval_us: u64,
+        #[case] bps: u64, #[case] packets: usize, #[case] interval_us: u64,
     ) {
         let mut cfg = brutal_config();
         cfg.set_brutal_rate_bps(bps);
         let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
         let start = Instant::now();
-        assert_eq!(r.get_next_release_time().can_burst(), free != 0);
-        // Exercise both construction and a fresh idle restart after the
-        // previous burst was charged. Burst permission applies to the next pkt.
         for now in [start, start + Duration::from_secs(1)] {
-            assert_eq!(r.get_next_release_time().time(now), None);
-            for i in 0..free + charged {
+            let initial = r.get_next_release_time();
+            assert_eq!(initial.time(now), None);
+            let mut i = 0;
+            loop {
                 r.pacer.on_packet_sent(
                     now,
                     i * 1200,
@@ -1412,18 +1410,18 @@ mod tests {
                     true,
                     &r.rtt_stats,
                 );
+                i += 1;
                 let next = r.get_next_release_time();
-                if i < free {
-                    assert_eq!(next.time(now), None);
-                } else {
-                    let n = (i + 1 - free) as u64;
-                    assert_eq!(
-                        next.time(now),
-                        Some(now + Duration::from_micros(n * interval_us))
-                    );
-                    assert_eq!(next.can_burst(), i + 1 < free + charged);
+                if !(next.can_burst() || next.time_eq(&initial, now)) {
+                    break;
                 }
+                assert!(i < packets, "GSO would include an extra segment");
             }
+            assert_eq!(i, packets);
+            assert_eq!(
+                r.get_next_release_time().time(now),
+                Some(now + Duration::from_micros(i as u64 * interval_us))
+            );
         }
     }
 

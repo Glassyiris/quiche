@@ -115,11 +115,16 @@ impl Handshake {
     }
 
     pub fn set_session_1rtt(&mut self, session: &[u8]) -> Result<()> {
+        self.set_session(session)?;
         unsafe { SSL_set_early_data_enabled(self.as_mut_ptr(), 0) };
-        self.set_session(session)
+        Ok(())
     }
 
     pub fn set_session(&mut self, session: &[u8]) -> Result<()> {
+        if self.handshake_started || self.is_completed() {
+            return Err(Error::InvalidState);
+        }
+
         unsafe {
             let ctx = SSL_get_SSL_CTX(self.as_ptr());
 

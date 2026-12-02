@@ -367,6 +367,8 @@ impl Drop for Context {
 
 pub struct Handshake {
     ptr: NonNull<SSL>,
+    // BoringSSL only accepts a session before its first handshake step.
+    handshake_started: bool,
     /// SSL_process_quic_post_handshake should be called when whenever
     /// SSL_provide_quic_data is called to process the provided data.
     provided_data_outstanding: bool,
@@ -385,6 +387,7 @@ impl Handshake {
     fn new(ptr: NonNull<SSL>) -> Handshake {
         Handshake {
             ptr,
+            handshake_started: false,
             provided_data_outstanding: false,
         }
     }
@@ -544,6 +547,7 @@ impl Handshake {
     pub fn provide_data(
         &mut self, level: crypto::Level, buf: &[u8],
     ) -> Result<()> {
+        self.handshake_started = true;
         self.provided_data_outstanding = true;
         let rc = unsafe {
             SSL_provide_quic_data(
@@ -557,6 +561,7 @@ impl Handshake {
     }
 
     pub fn do_handshake(&mut self, ex_data: &mut ExData) -> Result<()> {
+        self.handshake_started = true;
         self.set_ex_data(*QUICHE_EX_DATA_INDEX, ex_data)?;
         let rc = unsafe { SSL_do_handshake(self.as_mut_ptr()) };
         self.set_ex_data::<Connection>(*QUICHE_EX_DATA_INDEX, ptr::null())?;
@@ -566,6 +571,7 @@ impl Handshake {
     }
 
     pub fn process_post_handshake(&mut self, ex_data: &mut ExData) -> Result<()> {
+        self.handshake_started = true;
         // If SSL_provide_quic_data hasn't been called since we last called
         // SSL_process_quic_post_handshake, then there's nothing to do.
         if !self.provided_data_outstanding {
@@ -633,7 +639,9 @@ impl Handshake {
 
     pub fn clear(&mut self) -> Result<()> {
         let rc = unsafe { SSL_clear(self.as_mut_ptr()) };
-        self.map_result_ssl(rc)
+        self.map_result_ssl(rc)?;
+        self.handshake_started = false;
+        Ok(())
     }
 
     fn as_ptr(&self) -> *const SSL {

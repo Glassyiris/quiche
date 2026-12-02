@@ -775,6 +775,31 @@ fn session_der_consumes_each_ticket() {
     assert_eq!(pipe.client.session(), None);
 }
 
+#[test]
+fn session_1rtt_rejects_late_install() {
+    let mut completed = test_utils::Pipe::new("cubic").unwrap();
+    completed.handshake().unwrap();
+    let session = completed.client.session().unwrap().to_vec();
+    let ticket = completed.client.take_tls_session_der().unwrap();
+
+    let mut started = test_utils::Pipe::new("cubic").unwrap();
+    assert_eq!(
+        started.client.send(&mut [0; 1]).map(|v| v.0),
+        Err(Error::Done)
+    );
+    assert!(!started.client.is_established());
+    assert_eq!(started.client.stats().sent, 0);
+    for conn in [&mut started.client, &mut completed.client] {
+        // State takes precedence over decoding, also before any packet exists.
+        assert_eq!(
+            conn.set_tls_session_1rtt(b"not DER"),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(conn.set_tls_session_1rtt(&ticket), Err(Error::InvalidState));
+        assert_eq!(conn.set_session(&session), Err(Error::InvalidState));
+    }
+}
+
 #[rstest]
 fn session_1rtt_uses_new_peer_limits(#[values(false, true)] early_data: bool) {
     let mut client = test_utils::Pipe::default_config("cubic").unwrap();
@@ -810,6 +835,10 @@ fn session_1rtt_uses_new_peer_limits(#[values(false, true)] early_data: bool) {
     // The per-SSL switch must not disable early data on the shared SSL_CTX.
     let mut sibling = shared_tls_pipe(&client, &mut server, "quic.tech");
     sibling.client.set_session(&legacy_ticket).unwrap();
+    assert_eq!(
+        sibling.client.set_tls_session_1rtt(b"not DER"),
+        Err(Error::TlsFail)
+    );
     test_utils::emit_flight(&mut sibling.client).unwrap();
     assert_eq!(sibling.client.is_in_early_data(), early_data);
 }
