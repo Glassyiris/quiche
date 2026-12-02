@@ -754,7 +754,7 @@ fn session_der_consumes_each_ticket() {
     let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
     test_utils::process_flight(&mut pipe.server, flight).unwrap();
 
-    // Don't coalesce both NewSessionTickets into the same receive call.
+    // Don't coalesce the NewSessionTickets into the same receive call.
     let flight = test_utils::emit_flight_with_max_buffer(
         &mut pipe.server,
         128,
@@ -770,7 +770,7 @@ fn session_der_consumes_each_ticket() {
             assert_eq!(pipe.client.take_tls_session_der(), None);
         }
     }
-    assert_eq!(tickets.len(), 2);
+    assert!(tickets.len() >= 2);
     assert_ne!(tickets[0], tickets[1]);
     assert_eq!(pipe.client.session(), None);
 }

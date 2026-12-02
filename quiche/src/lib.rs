@@ -1170,12 +1170,8 @@ impl Config {
         self.brutal_rate_bps = bps;
     }
 
-    /// Sets custom BBR settings.
-    ///
-    /// This API is experimental and will be removed in the future.
-    ///
-    /// Currently this only applies if cc_algorithm is
-    /// `CongestionControlAlgorithm::Bbr2Gcongestion` is set.
+    /// Overrides the [`BbrParams`] used by
+    /// [`CongestionControlAlgorithm::Bbr2Gcongestion`].
     ///
     /// The default value is `None`.
     ///
@@ -4123,7 +4119,9 @@ impl<F: BufFactory> Connection<F> {
     }
 
     /// Writes one UDP datagram using the given frame policy and send time.
-    /// Address selection and pacing information follow [`Self::send_on_path`].
+    /// Address selection follows [`Self::send_on_path`]. With
+    /// [`SendMode::ControlOnly`], the `at` field of [`SendInfo`] is `now`,
+    /// not the data pacer's release time.
     ///
     /// On success, calls `visit_stream` in wire order for every nonempty
     /// STREAM byte range encoded in the returned datagram, including
@@ -4131,8 +4129,8 @@ impl<F: BufFactory> Connection<F> {
     /// packet construction, not socket submission or acknowledgement.
     ///
     /// Use the same monotonic clock for [`Self::recv_at`] and
-    /// [`Self::on_timeout_at`]. BBR2's initialization timestamps still use
-    /// the system monotonic clock.
+    /// [`Self::on_timeout_at`]. BBR2 initialization and explicit migration
+    /// via [`Self::migrate`] still use the system monotonic clock.
     pub fn send_on_path_with_meta_at<M>(
         &mut self, out: &mut [u8], from: Option<SocketAddr>,
         to: Option<SocketAddr>, now: Instant, mode: SendMode,
@@ -5103,10 +5101,8 @@ impl<F: BufFactory> Connection<F> {
                     continue;
                 }
 
-                // Autotune the stream window size, but only if this is not a
-                // retransmission (on a retransmit the stream will be in
-                // `self.streams.almost_full()` but it's `almost_full()`
-                // method returns false.
+                // Autotune only on consumption. Retransmission and explicit
+                // window floors can queue a stream without consuming credit.
                 if stream.recv.almost_full() {
                     stream.recv.autotune_window(now, path.recovery.rtt());
                 }

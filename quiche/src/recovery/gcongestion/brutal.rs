@@ -34,7 +34,7 @@ use super::Lost;
 use super::RecoveryStats;
 use super::RttStats;
 
-/// Fixed-rate sender with one bandwidth-delay product of in-flight data.
+/// Fixed-rate sender with a one-BDP congestion window, floored at 10 MSS.
 #[derive(Debug)]
 pub(crate) struct Brutal {
     rate_bytes_per_sec: u64,
@@ -43,7 +43,6 @@ pub(crate) struct Brutal {
 }
 
 impl Brutal {
-    /// Initializes the fixed bit rate and the path's starting RTT and MSS.
     pub(super) fn new(bps: u64, srtt: Duration, mss: usize) -> Self {
         Self {
             rate_bytes_per_sec: (bps / 8).max(1),

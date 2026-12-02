@@ -169,16 +169,8 @@ fn control_only_requeues_ack_declared_stream_loss() {
     let (_, first) =
         send(&mut p.client, &mut buf, now, SendMode::Normal).unwrap();
     assert_eq!(first.as_slice(), &[(0, 0..5)]);
-    // Drop the STREAM packet. Deliver the following three PINGs so the
-    // receiver's real ACK declares that packet lost by packet threshold.
-    for _ in 0..3 {
-        p.client.send_ack_eliciting().unwrap();
-        let (n, _) =
-            send(&mut p.client, &mut buf, now, SendMode::Normal).unwrap();
-        p.server_recv(&mut buf[..n]).unwrap();
-    }
-    let (n, _) = p.server.send(&mut buf).unwrap();
-    p.client_recv(&mut buf[..n]).unwrap();
+    // Drop the STREAM packet; the peer's ACK declares it lost.
+    test_utils::trigger_ack_based_loss(&mut p.client, &mut p.server);
     assert!(p
         .client
         .paths

@@ -172,6 +172,9 @@ pub(super) trait CongestionControl: Debug {
 /// utilization and avoiding congestion. Custom values should be choosen
 /// carefully since incorrect values can lead to network degradation for all
 /// connections on the shared network.
+///
+/// For the fractional overrides below, `None` keeps the default. `Some`
+/// does not clamp out-of-range or non-finite values.
 #[derive(Debug, Default, Copy, Clone, PartialEq)]
 #[repr(C)]
 pub struct BbrParams {
