@@ -480,7 +480,6 @@ pub struct GRecovery {
 
     pub bytes_lost: u64,
 
-    max_datagram_size: usize,
     time_sent_set_to_now: bool,
 
     #[cfg(feature = "qlog")]
@@ -545,7 +544,6 @@ impl GRecovery {
             bytes_in_flight: Default::default(),
             bytes_lost: 0,
 
-            max_datagram_size: recovery_config.max_send_udp_payload_size,
             time_sent_set_to_now: cc.time_sent_set_to_now(),
 
             #[cfg(feature = "qlog")]
@@ -556,13 +554,7 @@ impl GRecovery {
 
             outstanding_non_ack_eliciting: 0,
 
-            pacer: Pacer::new(
-                recovery_config.pacing,
-                cc,
-                recovery_config
-                    .max_pacing_rate
-                    .map(Bandwidth::from_mbits_per_second),
-            ),
+            pacer: Pacer::new(recovery_config, cc),
 
             newly_acked: Vec::new(),
             lost_reuse: Vec::new(),
@@ -1079,17 +1071,16 @@ impl RecoveryOps for GRecovery {
     }
 
     fn max_datagram_size(&self) -> usize {
-        self.max_datagram_size
+        self.pacer.mss
     }
 
     fn pmtud_update_max_datagram_size(&mut self, new_max_datagram_size: usize) {
-        self.max_datagram_size = new_max_datagram_size;
-        self.pacer.update_mss(self.max_datagram_size);
+        self.pacer.update_mss(new_max_datagram_size);
     }
 
     fn update_max_datagram_size(&mut self, new_max_datagram_size: usize) {
         self.pmtud_update_max_datagram_size(
-            self.max_datagram_size.min(new_max_datagram_size),
+            self.max_datagram_size().min(new_max_datagram_size),
         )
     }
 
@@ -1235,13 +1226,15 @@ impl RecoveryOps for GRecovery {
             .pacing_rate(self.bytes_in_flight.get(), &self.rtt_stats);
 
         let floor = if pacing_rate < Bandwidth::from_kbits_per_second(1200) {
-            self.max_datagram_size
+            self.max_datagram_size()
         } else {
-            2 * self.max_datagram_size
+            2 * self.max_datagram_size()
         };
 
         pacing_rate
-            .to_bytes_per_period(ReleaseDecision::EQUAL_THRESHOLD)
+            .to_bytes_per_period(
+                ReleaseDecision::EQUAL_THRESHOLD.max(self.pacer.granularity),
+            )
             .min(64 * 1024)
             .max(floor as u64) as usize
     }
@@ -1383,6 +1376,259 @@ mod tests {
         assert_eq!(b.get_congestion_window(), usize::MAX);
         assert!(b.can_send(usize::MAX - 1));
         assert!(b.is_cwnd_limited(usize::MAX));
+    }
+
+    #[test]
+    fn bbr_userspace_quantum_keeps_the_byte_ceiling() {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        cfg.set_custom_bbr_params(crate::BbrParams {
+            initial_pacing_rate_bytes_per_second: Some(80_000_000),
+            ..Default::default()
+        });
+        let quantum = |config: &Config| {
+            GRecovery::new(&RecoveryConfig::from_config(config))
+                .unwrap()
+                .send_quantum()
+        };
+        assert_eq!(quantum(&cfg), 4000);
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        assert_eq!(quantum(&cfg), 64 * 1024);
+    }
+
+    #[test]
+    fn active_bbr_bursts_and_keeps_late_credit_until_loss() {
+        const MSS: usize = 1200;
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        cfg.set_initial_congestion_window_packets(64);
+        cfg.set_initial_rtt(Duration::from_millis(5));
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let start = Instant::now();
+        let sent_at = |i| start + Duration::from_micros(i * 80);
+        for i in 0..10 {
+            r.pacer.on_packet_sent(
+                sent_at(i),
+                i as usize * MSS,
+                i,
+                MSS,
+                true,
+                &r.rtt_stats,
+            );
+        }
+        let now = start + Duration::from_millis(5);
+        // Keep one packet outstanding while ACKs establish a bandwidth sample.
+        let acked: [Acked; 9] = std::array::from_fn(|i| Acked {
+            pkt_num: i as u64,
+            time_sent: sent_at(i as u64),
+        });
+        r.pacer.on_congestion_event(
+            true,
+            10 * MSS,
+            MSS,
+            now,
+            &acked,
+            &[],
+            9,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        let spacing = r
+            .pacer
+            .pacing_rate(MSS, &r.rtt_stats)
+            .transfer_time(MSS as u64);
+        let mut count = 0;
+        loop {
+            r.pacer.on_packet_sent(
+                now,
+                (1 + count) * MSS,
+                10 + count as u64,
+                MSS,
+                true,
+                &r.rtt_stats,
+            );
+            count += 1;
+            if !r.get_next_release_time().can_burst() {
+                break;
+            }
+            assert!(count < 64);
+        }
+        assert!(
+            count > 2,
+            "active BBR stayed at its legacy two-packet burst"
+        );
+        let deadline = r.get_next_release_time().time(now).unwrap();
+        let late = deadline + Duration::from_micros(700);
+        r.pacer.on_packet_sent(
+            late,
+            (1 + count) * MSS,
+            10 + count as u64,
+            MSS,
+            true,
+            &r.rtt_stats,
+        );
+        let release = r.get_next_release_time();
+        assert!(release.can_burst());
+        assert_eq!(release.time(start), Some(deadline + spacing));
+        let loss_time = late + Duration::from_millis(1);
+        r.pacer.on_congestion_event(
+            false,
+            (2 + count) * MSS,
+            (1 + count) * MSS,
+            loss_time,
+            &[],
+            &[Lost {
+                packet_number: 9,
+                bytes_lost: MSS,
+            }],
+            10,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        let after_loss = r.get_next_release_time();
+        assert!(!after_loss.can_burst());
+        assert_eq!(after_loss.time(start), Some(loss_time));
+    }
+
+    #[test]
+    fn ack_reopening_a_full_brutal_window_preserves_bounded_credit() {
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(50_000_000);
+        cfg.set_initial_rtt(Duration::from_micros(100));
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+        let cwnd = r.cwnd();
+        r.pacer
+            .on_packet_sent(now, cwnd - 1200, 1, 1200, true, &r.rtt_stats);
+        let deadline = r.get_next_release_time().time(now).unwrap();
+        let ack_time = now + Duration::from_micros(100);
+        r.pacer.on_congestion_event(
+            true,
+            cwnd,
+            0,
+            ack_time,
+            &[Acked {
+                pkt_num: 1,
+                time_sent: now,
+            }],
+            &[],
+            2,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        r.pacer.on_packet_sent(
+            deadline + Duration::from_micros(700),
+            0,
+            2,
+            1200,
+            true,
+            &r.rtt_stats,
+        );
+        assert_eq!(
+            r.get_next_release_time().time(now),
+            Some(deadline + Duration::from_micros(192))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(800_000, 1200, 1)]
+    #[case(5_000_000, 2400, 2)]
+    #[case(50_000_000, 6250, 5)]
+    fn userspace_burst_respects_rate_and_window(
+        #[case] bps: u64, #[case] quantum: usize, #[case] packets: usize,
+    ) {
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(bps);
+        cfg.set_initial_rtt(Duration::from_micros(100));
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        assert_eq!(r.send_quantum(), quantum);
+        let now = Instant::now();
+        for i in 0..packets {
+            let release = r.get_next_release_time();
+            assert!(release.time(now).is_none() || release.can_burst());
+            r.pacer.on_packet_sent(
+                now,
+                i * 1200,
+                i as u64,
+                1200,
+                true,
+                &r.rtt_stats,
+            );
+        }
+        let release = r.get_next_release_time();
+        assert!(!release.can_burst());
+        let next = release.time(now).unwrap();
+        r.pacer.on_packet_sent(
+            next,
+            r.cwnd() - 1200,
+            packets as u64,
+            1200,
+            true,
+            &r.rtt_stats,
+        );
+        assert!(!r.get_next_release_time().can_burst());
+    }
+
+    #[test]
+    fn brutal_late_wakes_keep_rate_but_idle_does_not_earn_credit() {
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(5_000_000);
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let start = Instant::now();
+        let mut now = start;
+        let mut packets = 0;
+        let end = start + Duration::from_secs(1);
+        // Charge the startup burst before measuring the backlogged second.
+        for i in 0..2 {
+            r.pacer.on_packet_sent(
+                now,
+                i * 1200,
+                i as u64,
+                1200,
+                true,
+                &r.rtt_stats,
+            );
+        }
+        loop {
+            let release = r.get_next_release_time();
+            if let Some(at) = release.time(now).filter(|_| !release.can_burst()) {
+                now = at + Duration::from_micros(1100 + (packets % 3) * 200);
+            }
+            if now >= end {
+                break;
+            }
+            r.pacer.on_packet_sent(
+                now,
+                1200,
+                packets + 2,
+                1200,
+                true,
+                &r.rtt_stats,
+            );
+            packets += 1;
+        }
+        assert!(
+            (587_500..=625_000).contains(&(packets * 1200)),
+            "{packets} packets"
+        );
+        now += Duration::from_millis(500);
+        for i in 0..2 {
+            r.pacer.on_packet_sent(
+                now,
+                i * 1200,
+                packets + 2 + i as u64,
+                1200,
+                true,
+                &r.rtt_stats,
+            );
+        }
+        let release = r.get_next_release_time();
+        assert!(!release.can_burst());
+        assert_eq!(release.time(now), Some(now + Duration::from_micros(3840)));
     }
 
     #[rstest::rstest]

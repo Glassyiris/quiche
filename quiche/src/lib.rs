@@ -621,6 +621,7 @@ pub struct Config {
     hystart: bool,
 
     pacing: bool,
+    pacing_granularity: Duration,
     /// Send rate limit in Mbps
     max_pacing_rate: Option<u64>,
 
@@ -705,6 +706,7 @@ impl Config {
             pmtud_max_probes: pmtud::MAX_PROBES_DEFAULT,
             hystart: true,
             pacing: true,
+            pacing_granularity: Duration::ZERO,
             max_pacing_rate: None,
 
             tx_cap_factor: TX_CAP_FACTOR,
@@ -1271,6 +1273,17 @@ impl Config {
     /// The default value is `true`.
     pub fn enable_pacing(&mut self, v: bool) {
         self.pacing = v;
+    }
+
+    /// Sets the timer granularity for userspace-paced BBR2 and Brutal sends.
+    ///
+    /// A nonzero interval lets the sender batch up to a timer tick of data
+    /// and retain at most two ticks of late wakeup credit while pacing limits
+    /// transmission. It does not enable pacing or change the congestion window.
+    /// Leave this at the default, [`Duration::ZERO`], for the original pacing
+    /// schedule, including when the kernel schedules individual transmit times.
+    pub fn set_pacing_granularity(&mut self, granularity: Duration) {
+        self.pacing_granularity = granularity;
     }
 
     /// Sets the max value for pacing rate.

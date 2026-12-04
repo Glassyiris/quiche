@@ -139,6 +139,8 @@ pub struct RecoveryConfig {
     pub custom_bbr_params: Option<BbrParams>,
     pub hystart: bool,
     pub pacing: bool,
+    /// Timer granularity advertised by a userspace-paced sender.
+    pub pacing_granularity: Duration,
     pub max_pacing_rate: Option<u64>,
     pub initial_congestion_window_packets: usize,
     /// Fixed congestion window in bytes for the unchecked controller.
@@ -158,6 +160,7 @@ impl RecoveryConfig {
             custom_bbr_params: config.custom_bbr_params,
             hystart: config.hystart,
             pacing: config.pacing,
+            pacing_granularity: config.pacing_granularity,
             max_pacing_rate: config.max_pacing_rate,
             initial_congestion_window_packets: config
                 .initial_congestion_window_packets,

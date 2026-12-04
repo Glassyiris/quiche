@@ -28,11 +28,13 @@
 // NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use std::time::Duration;
 use std::time::Instant;
 
 use crate::recovery::gcongestion::Bandwidth;
 use crate::recovery::gcongestion::CongestionControl;
 use crate::recovery::rtt::RttStats;
+use crate::recovery::RecoveryConfig;
 use crate::recovery::RecoveryStats;
 use crate::recovery::ReleaseDecision;
 use crate::recovery::ReleaseTime;
@@ -72,6 +74,8 @@ impl GccSender {
 pub struct Pacer {
     /// Should this [`Pacer`] be making any release decisions?
     enabled: bool,
+    pub(super) granularity: Duration,
+    pub(super) mss: usize,
     /// Underlying sender
     sender: GccSender,
     /// The maximum rate the [`Pacer`] will use.
@@ -91,14 +95,16 @@ pub struct Pacer {
 
 impl Pacer {
     /// Creates a pacer with the sender's idle burst allowance.
-    pub(crate) fn new(
-        enabled: bool, sender: GccSender, max_pacing_rate: Option<Bandwidth>,
-    ) -> Self {
+    pub(crate) fn new(config: &RecoveryConfig, sender: GccSender) -> Self {
         let initial_burst_size = sender.initial_burst_size();
         Pacer {
-            enabled,
+            enabled: config.pacing,
+            granularity: config.pacing_granularity,
+            mss: config.max_send_udp_payload_size,
             sender,
-            max_pacing_rate,
+            max_pacing_rate: config
+                .max_pacing_rate
+                .map(Bandwidth::from_mbits_per_second),
             burst_tokens: initial_burst_size,
             ideal_next_packet_send_time: ReleaseTime::Immediate,
             initial_burst_size,
@@ -167,17 +173,24 @@ impl Pacer {
         // The next packet should be sent as soon as the current packet has been
         // transferred. PacingRate is based on bytes in flight including this
         // packet.
-        let delay = self
-            .pacing_rate(bytes_in_flight + bytes, rtt_stats)
-            .transfer_time(bytes as u64);
+        let rate = self.pacing_rate(bytes_in_flight + bytes, rtt_stats);
+        let delay = rate.transfer_time(bytes as u64);
 
         if !self.pacing_limited || self.lumpy_tokens == 0 {
             // Reset `lumpy_tokens` if the application or congestion window
             // throttles sending, or if the token runs out.
-            self.lumpy_tokens = 1.max(LUMPY_PACING_SIZE.min(
-                (self.sender.get_congestion_window_in_packets() as f64 *
-                    LUMPY_PACING_CWND_FRACTION) as usize,
-            ));
+            let window = self.sender.get_congestion_window_in_packets();
+            self.lumpy_tokens = 1.max(
+                LUMPY_PACING_SIZE
+                    .min((window as f64 * LUMPY_PACING_CWND_FRACTION) as usize),
+            );
+            if !self.granularity.is_zero() {
+                let budget =
+                    rate.to_bytes_per_period(self.granularity).min(64 * 1024);
+                let packets = budget as usize / self.mss.max(1);
+                self.lumpy_tokens =
+                    self.lumpy_tokens.max(packets.min(window / 2));
+            }
 
             if self.sender.bandwidth_estimate(rtt_stats) <
                 LUMPY_PACING_MIN_BANDWIDTH_KBPS
@@ -194,8 +207,32 @@ impl Pacer {
             }
         }
 
+        if !self.granularity.is_zero() {
+            let room = self
+                .sender
+                .get_congestion_window()
+                .saturating_sub(bytes_in_flight + bytes);
+            self.lumpy_tokens = self.lumpy_tokens.min(1 + room / self.mss.max(1));
+        }
+
         self.lumpy_tokens -= 1;
-        self.ideal_next_packet_send_time.set_max(sent_time);
+        let floor = match self.ideal_next_packet_send_time {
+            ReleaseTime::At(ideal)
+                if !self.granularity.is_zero() && self.pacing_limited =>
+            {
+                let late = sent_time.saturating_duration_since(ideal);
+                let credit = self.granularity.saturating_mul(2);
+                // A drained flight after a long idle is not a missed timer
+                // tick.
+                if bytes_in_flight == 0 && late > credit {
+                    sent_time
+                } else {
+                    sent_time - late.min(credit)
+                }
+            },
+            _ => sent_time,
+        };
+        self.ideal_next_packet_send_time.set_max(floor);
         self.ideal_next_packet_send_time.inc(delay);
         // Stop making up for lost time if underlying sender prevents sending.
         self.pacing_limited = self.sender.can_send(bytes_in_flight + bytes);
@@ -209,6 +246,10 @@ impl Pacer {
         lost_packets: &[Lost], least_unacked: u64, rtt_stats: &RttStats,
         recovery_stats: &mut RecoveryStats,
     ) {
+        let was_window_limited = !self.granularity.is_zero() &&
+            !self.pacing_limited &&
+            !acked_packets.is_empty() &&
+            !self.sender.can_send(prior_in_flight);
         self.sender.on_congestion_event(
             rtt_updated,
             prior_in_flight,
@@ -228,6 +269,14 @@ impl Pacer {
         if !lost_packets.is_empty() {
             // Clear any burst tokens when entering recovery.
             self.burst_tokens = 0;
+            if !self.granularity.is_zero() {
+                self.ideal_next_packet_send_time.set_max(event_time);
+                self.lumpy_tokens = 0;
+                self.pacing_limited = false;
+            }
+        } else if was_window_limited && self.sender.can_send(bytes_in_flight) {
+            // An ACK reopening a full window is not an application idle period.
+            self.pacing_limited = true;
         }
 
         if let Some(max_pacing_rate) = self.max_pacing_rate {
@@ -286,6 +335,7 @@ impl Pacer {
     }
 
     pub fn update_mss(&mut self, new_mss: usize) {
+        self.mss = new_mss;
         self.sender.update_mss(new_mss)
     }
 
