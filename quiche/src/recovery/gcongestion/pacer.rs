@@ -113,6 +113,34 @@ impl Pacer {
         }
     }
 
+    pub(super) fn replace_sender(&mut self, sender: GccSender) {
+        self.initial_burst_size = sender.initial_burst_size();
+        self.burst_tokens = self.burst_tokens.min(self.initial_burst_size);
+        self.lumpy_tokens = 0;
+        self.pacing_limited = false;
+        self.ideal_next_packet_send_time = ReleaseTime::Immediate;
+        self.sender = sender;
+    }
+
+    pub(super) fn time_sent_set_to_now(&self) -> bool {
+        self.sender.time_sent_set_to_now()
+    }
+
+    pub(super) fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
+        match &self.sender {
+            GccSender::Brutal(brutal) => {
+                let rate = brutal.pacing_rate_bytes_per_sec();
+                Some(match self.max_pacing_rate {
+                    Some(cap) if self.enabled => {
+                        rate.min(cap.to_bytes_per_second())
+                    },
+                    _ => rate,
+                })
+            },
+            GccSender::Bbr2(_) => None,
+        }
+    }
+
     pub fn get_next_release_time(&self) -> ReleaseDecision {
         if !self.enabled {
             return ReleaseDecision {

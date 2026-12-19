@@ -1103,7 +1103,8 @@ pub struct PathStats {
     pub pmtu: usize,
 
     /// The most recent data delivery rate estimate in bytes/s.
-    /// Brutal reports its fixed target rate, not measured delivery.
+    /// Brutal reports its loss-compensated target rate before any pacing cap,
+    /// not measured delivery.
     ///
     /// Note that this value could be inaccurate if the application does not
     /// respect pacing hints (see [`SendInfo.at`] and [Pacing] for more
@@ -1115,8 +1116,9 @@ pub struct PathStats {
 
     /// The maximum bandwidth estimate for the connection in bytes/s.
     ///
-    /// BBR2 reports an estimate; Brutal reports its fixed target rate, not
-    /// measured bandwidth. Other algorithms do not provide this metric.
+    /// BBR2 reports an estimate; Brutal reports its loss-compensated target
+    /// rate before any pacing cap, not measured bandwidth. Other algorithms do
+    /// not provide this metric.
     pub max_bandwidth: Option<u64>,
 
     /// The total number of confirmed persistent RTT jump episodes.

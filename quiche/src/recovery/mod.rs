@@ -386,6 +386,23 @@ impl Recovery {
     pub fn new(config: &Config) -> Self {
         Self::new_with_config(&RecoveryConfig::from_config(config))
     }
+
+    pub(crate) fn enable_brutal(&mut self, bytes_per_sec: u64) -> Result<()> {
+        match self {
+            Recovery::GCongestion(g) => {
+                g.enable_brutal(bytes_per_sec);
+                Ok(())
+            },
+            Recovery::Legacy(_) => Err(crate::Error::InvalidState),
+        }
+    }
+
+    pub(crate) fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
+        match self {
+            Recovery::GCongestion(g) => g.brutal_rate_bytes_per_sec(),
+            Recovery::Legacy(_) => None,
+        }
+    }
 }
 
 /// Available congestion control algorithms.
@@ -428,9 +445,10 @@ pub enum CongestionControlAlgorithm {
         doc(cfg(feature = "congestion_window_unchecked_available"))
     )]
     CongestionWindowUnchecked = 5,
-    /// Fixed-rate paced sender (`brutal` in string form). Its window follows
-    /// the target rate and smoothed RTT, not packet loss. Use only with a
-    /// rate appropriate for the path; see [`Config::set_brutal_rate_bps`].
+    /// Loss-compensated paced sender (`brutal` in string form). Scales pacing
+    /// up by `1 / max(ack_rate, 0.8)` (up to +25%) over a 5-second window with
+    /// a `max(2 * pacing_rate * srtt, 10 * mss)` congestion window. Use only
+    /// with a rate appropriate for the path; see [`Config::set_brutal_rate_bps`].
     Brutal          = 6,
 }
 

@@ -478,3 +478,43 @@ fn zerortt_committed_prefix() {
     assert_eq!(p.server.stream_recv(0, &mut buf), Ok((6, true)));
     assert_eq!(&buf[..6], b"prefix");
 }
+
+#[test]
+fn connection_enable_brutal_switches_from_bbr_and_rejects_invalid_states() {
+    let mut bbr = Pipe::new("bbr2").unwrap();
+    bbr.handshake().unwrap();
+    bbr.advance().unwrap();
+    assert_eq!(bbr.client.brutal_rate_bytes_per_sec(), None);
+    assert_eq!(bbr.client.enable_brutal(0), Err(Error::InvalidState));
+    assert_eq!(
+        bbr.client.enable_brutal(u64::MAX / 8 + 1),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(bbr.client.brutal_rate_bytes_per_sec(), None);
+
+    bbr.client.enable_brutal(1_250_000).unwrap();
+    assert_eq!(bbr.client.brutal_rate_bytes_per_sec(), Some(1_250_000));
+    let stats = bbr.client.path_stats().next().unwrap();
+    assert_eq!(stats.delivery_rate, 1_250_000);
+    // Stream traffic continues cleanly after switching CC.
+    bbr.client.stream_send(0, b"after-brutal", true).unwrap();
+    bbr.advance().unwrap();
+    let mut buf = [0; 64];
+    assert_eq!(bbr.server.stream_recv(0, &mut buf), Ok((12, true)));
+    assert_eq!(&buf[..12], b"after-brutal");
+
+    let mut no_pacing_cfg = Pipe::default_config("bbr2").unwrap();
+    no_pacing_cfg.enable_pacing(false);
+    let mut no_pacing = Pipe::with_config(&mut no_pacing_cfg).unwrap();
+    no_pacing.handshake().unwrap();
+    assert_eq!(
+        no_pacing.client.enable_brutal(1_250_000),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(no_pacing.client.brutal_rate_bytes_per_sec(), None);
+
+    let mut cubic = Pipe::new("cubic").unwrap();
+    cubic.handshake().unwrap();
+    assert_eq!(cubic.client.enable_brutal(1_250_000), Err(Error::InvalidState));
+    assert_eq!(cubic.client.brutal_rate_bytes_per_sec(), None);
+}

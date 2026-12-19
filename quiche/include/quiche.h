@@ -796,11 +796,13 @@ typedef struct {
     size_t pmtu;
 
     // The most recent data delivery rate estimate in bytes/s.
-    // Brutal reports its configured target, not measured delivery.
+    // Brutal reports its loss-compensated target rate before any pacing cap,
+    // not measured delivery.
     uint64_t delivery_rate;
 
     // The maximum bandwidth estimate for the connection in bytes/s.
-    // Brutal reports its configured target, not measured bandwidth.
+    // Brutal reports its loss-compensated target rate before any pacing cap,
+    // not measured bandwidth.
     uint64_t max_bandwidth;
 
     // The congestion window in bytes at the end of the startup or slow start,

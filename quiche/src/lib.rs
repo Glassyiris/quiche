@@ -5945,6 +5945,53 @@ impl<F: BufFactory> Connection<F> {
         Some(self.paths.get_active().ok()?.recovery.gcongestion_enabled())
     }
 
+    /// Switches this connection's congestion controller to Brutal at
+    /// `bytes_per_sec` bytes per second.
+    ///
+    /// Requires pacing to be enabled, the connection to use gcongestion
+    /// (`Bbr2Gcongestion` or `Brutal`), and `bytes_per_sec` to be non-zero
+    /// and representable in bits per second (`<= u64::MAX / 8`). Preserves
+    /// in-flight packet tracking and measured RTT on existing paths.
+    pub fn enable_brutal(&mut self, bytes_per_sec: u64) -> Result<()> {
+        let rate_bps = bytes_per_sec
+            .checked_mul(8)
+            .filter(|&rate| rate != 0)
+            .ok_or(Error::InvalidState)?;
+        if !self.recovery_config.pacing {
+            return Err(Error::InvalidState);
+        }
+        if !matches!(
+            self.recovery_config.cc_algorithm,
+            CongestionControlAlgorithm::Bbr2Gcongestion |
+                CongestionControlAlgorithm::Brutal
+        ) {
+            return Err(Error::InvalidState);
+        }
+        for (_, path) in self.paths.iter() {
+            if !path.recovery.gcongestion_enabled() {
+                return Err(Error::InvalidState);
+            }
+        }
+        self.recovery_config.cc_algorithm = CongestionControlAlgorithm::Brutal;
+        self.recovery_config.brutal_rate_bps = rate_bps;
+        for (_, path) in self.paths.iter_mut() {
+            path.recovery.enable_brutal(bytes_per_sec)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the active Brutal pacing rate in bytes per second (respecting
+    /// `max_pacing_rate` when pacing is enabled), or `None` if the active path
+    /// is not using Brutal.
+    #[inline]
+    pub fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
+        self.paths
+            .get_active()
+            .ok()?
+            .recovery
+            .brutal_rate_bytes_per_sec()
+    }
+
     /// Returns the maximum pacing into the future.
     ///
     /// Equals 1/8 of the smoothed RTT, but at least 1ms and not greater than

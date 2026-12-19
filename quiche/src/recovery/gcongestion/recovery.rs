@@ -561,6 +561,20 @@ impl GRecovery {
         })
     }
 
+    pub(crate) fn enable_brutal(&mut self, bytes_per_sec: u64) {
+        let brutal = Brutal::from_bytes_per_sec(
+            bytes_per_sec,
+            self.rtt_stats.rtt(),
+            self.pacer.mss,
+        );
+        self.pacer.replace_sender(GccSender::Brutal(brutal));
+        self.time_sent_set_to_now = self.pacer.time_sent_set_to_now();
+    }
+
+    pub(crate) fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
+        self.pacer.brutal_rate_bytes_per_sec()
+    }
+
     fn detect_and_remove_lost_packets(
         &mut self, epoch: packet::Epoch, now: Instant,
     ) -> OnLossDetectionTimeoutOutcome {
@@ -1310,14 +1324,14 @@ mod tests {
         let mut cfg = brutal_config();
         assert_eq!(cfg.cc_algorithm as u32, 6);
         let default = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
-        assert_eq!(default.cwnd(), 416_250); // 10 Mbps, 333 ms
+        assert_eq!(default.cwnd(), 832_500); // 2 * 10 Mbps * 333 ms
         cfg.set_initial_rtt(Duration::from_millis(200));
         cfg.set_brutal_rate_bps(8_000_000);
         cfg.set_max_pacing_rate(1); // Mbps; caps the pacer, not the window.
         let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
         let now = Instant::now();
         let rate = Bandwidth::from_mbits_per_second(8);
-        assert_eq!(r.cwnd(), 200_000);
+        assert_eq!(r.cwnd(), 400_000);
         assert_eq!(r.delivery_rate(), rate);
         assert_eq!(r.max_bandwidth(), Some(rate));
         let capped_rate = Bandwidth::from_mbits_per_second(1);
@@ -1339,7 +1353,7 @@ mod tests {
             &r.rtt_stats,
             &mut r.recovery_stats,
         );
-        assert_eq!(r.cwnd(), 200_000);
+        assert_eq!(r.cwnd(), 400_000);
         assert_eq!(r.pacer.pacing_rate(0, &r.rtt_stats), capped_rate);
 
         r.rtt_stats.update_rtt(
@@ -1359,8 +1373,58 @@ mod tests {
             &r.rtt_stats,
             &mut r.recovery_stats,
         );
-        assert_eq!(r.cwnd(), 80_000);
+        assert_eq!(r.cwnd(), 160_000);
         assert_eq!(r.delivery_rate(), rate);
+    }
+
+    #[test]
+    fn enable_brutal_switches_from_bbr_and_preserves_rtt() {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        cfg.set_initial_rtt(Duration::from_millis(100));
+        cfg.set_max_pacing_rate(8); // 8 Mbps = 1_000_000 B/s
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+        // Send packets under BBR to populate burst/lumpy/release state.
+        for pn in 0..60 {
+            r.pacer
+                .on_packet_sent(now, pn as usize * 1200, pn, 1200, true, &r.rtt_stats);
+        }
+        r.rtt_stats.update_rtt(
+            Duration::from_millis(50),
+            Duration::ZERO,
+            now,
+            true,
+        );
+        assert_eq!(r.brutal_rate_bytes_per_sec(), None);
+        r.enable_brutal(2_500_000);
+        // Active getter respects max_pacing_rate (1_000_000 B/s).
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(1_000_000));
+        assert_eq!(r.cwnd(), 250_000); // 2 * 2_500_000 * 50 ms
+        assert_eq!(r.delivery_rate().to_bytes_per_second(), 2_500_000);
+        // Pacer burst tokens and prior BBR release deadline are cleared.
+        let release = r.get_next_release_time();
+        assert!(!release.can_burst());
+        assert_eq!(release.time(now), None);
+        // Losses of pre-switch BBR packets are ignored by Brutal's tracker.
+        let pre_switch_lost: Vec<Lost> = (0..60)
+            .map(|pn| Lost {
+                packet_number: pn,
+                bytes_lost: 1200,
+            })
+            .collect();
+        r.pacer.on_congestion_event(
+            false,
+            60 * 1200,
+            0,
+            now,
+            &[],
+            &pre_switch_lost,
+            60,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        assert_eq!(r.delivery_rate().to_bytes_per_second(), 2_500_000);
     }
 
     #[test]
