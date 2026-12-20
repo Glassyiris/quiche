@@ -136,26 +136,17 @@ impl Brutal {
     ) -> Self {
         let base_rate_bytes_per_sec =
             bytes_per_sec.clamp(1, MAX_RATE_BYTES_PER_SEC);
-        let mss = mss.max(1);
-        Self {
+        let mut brutal = Self {
             base_rate_bytes_per_sec,
             pacing_rate_bytes_per_sec: base_rate_bytes_per_sec,
             srtt,
-            mss,
-            cwnd: Self::compute_cwnd(base_rate_bytes_per_sec, srtt, mss),
+            mss: mss.max(1),
+            cwnd: 0,
             first_pn: None,
             delivery: Delivery::default(),
-        }
-    }
-
-    fn compute_cwnd(
-        rate_bytes_per_sec: u64, srtt: Duration, mss: usize,
-    ) -> usize {
-        let bdp = Bandwidth::from_bytes_per_second(rate_bytes_per_sec)
-            .to_bytes_per_period(srtt.saturating_mul(2));
-        usize::try_from(bdp)
-            .unwrap_or(usize::MAX)
-            .max(10_usize.saturating_mul(mss))
+        };
+        brutal.refresh_cwnd();
+        brutal
     }
 
     fn refresh_rate(&mut self) -> bool {
@@ -168,11 +159,12 @@ impl Brutal {
     }
 
     fn refresh_cwnd(&mut self) {
-        self.cwnd = Self::compute_cwnd(
-            self.pacing_rate_bytes_per_sec,
-            self.srtt,
-            self.mss,
-        );
+        let bdp = self
+            .max_bandwidth()
+            .to_bytes_per_period(self.srtt.saturating_mul(2));
+        self.cwnd = usize::try_from(bdp)
+            .unwrap_or(usize::MAX)
+            .max(10_usize.saturating_mul(self.mss));
     }
 }
 
