@@ -47,12 +47,14 @@ use crate::recovery::RecoveryStats;
 pub struct Lost {
     pub(super) packet_number: u64,
     pub(super) bytes_lost: usize,
+    pub(super) is_retransmissible: bool,
 }
 
 #[derive(Debug)]
 pub struct Acked {
     pub(super) pkt_num: u64,
     pub(super) time_sent: Instant,
+    pub(super) is_retransmissible: bool,
 }
 
 /// Statically dispatched sender owned by a path's pacer.
@@ -122,8 +124,6 @@ pub(super) trait CongestionControl: Debug {
 
     /// Adjust the current cwnd to a new maximal size
     fn limit_cwnd(&mut self, _max_cwnd: usize) {}
-
-    fn is_in_recovery(&self) -> bool;
 
     #[allow(dead_code)]
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool;

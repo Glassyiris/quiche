@@ -874,6 +874,7 @@ mod tests {
         let acked = [Acked {
             pkt_num,
             time_sent: sent_time,
+            is_retransmissible: true,
         }];
         let mut event = BBRv2CongestionEvent::new(
             ack_time,

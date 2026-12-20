@@ -137,9 +137,10 @@ struct LossDetectionResult {
 }
 
 impl RecoveryEpoch {
-    /// Discard the Epoch state and return the total size of unacked packets
-    /// that were discarded
-    fn discard(&mut self, cc: &mut Pacer) -> usize {
+    /// Stops tracking sent packets, schedules the frames of unacknowledged
+    /// ones for retransmission and returns the number of bytes they had in
+    /// flight.
+    fn abandon(&mut self, cc: &mut Pacer) -> usize {
         let unacked_bytes = self
             .sent_packets
             .drain(..)
@@ -149,12 +150,22 @@ impl RecoveryEpoch {
                         SentStatus::Sent {
                             in_flight,
                             sent_bytes,
+                            frames,
                             ..
                         },
                     pkt_num,
                 } = p
                 {
                     cc.on_packet_neutered(pkt_num);
+
+                    // Datagrams are never retransmitted, so requeueing them
+                    // would only count them as lost. MTU probes are still
+                    // requeued, as PMTUD does not probe again until the
+                    // previous probe is acked or lost.
+                    self.lost_frames_ack.extend(frames.into_iter().filter(|f| {
+                        !matches!(f, frame::Frame::DatagramHeader { .. })
+                    }));
+
                     if in_flight {
                         return sent_bytes;
                     }
@@ -163,13 +174,22 @@ impl RecoveryEpoch {
             })
             .sum();
 
-        std::mem::take(&mut self.sent_packets);
-        self.clear_lost_frames();
-        std::mem::take(&mut self.acked_frames);
         self.time_of_last_ack_eliciting_packet = None;
         self.loss_time = None;
         self.loss_probes = 0;
         self.pkts_in_flight = 0;
+
+        unacked_bytes
+    }
+
+    /// Discard the Epoch state and return the total size of unacked packets
+    /// that were discarded
+    fn discard(&mut self, cc: &mut Pacer) -> usize {
+        let unacked_bytes = self.abandon(cc);
+
+        std::mem::take(&mut self.sent_packets);
+        self.clear_lost_frames();
+        std::mem::take(&mut self.acked_frames);
 
         unacked_bytes
     }
@@ -225,10 +245,11 @@ impl RecoveryEpoch {
                         SentStatus::Sent {
                             time_sent,
                             in_flight,
+                            has_data,
+                            is_pmtud_probe,
                             sent_bytes,
                             frames,
                             ack_eliciting,
-                            ..
                         } => {
                             if in_flight {
                                 self.pkts_in_flight -= 1;
@@ -237,6 +258,9 @@ impl RecoveryEpoch {
                             newly_acked.push(Acked {
                                 pkt_num: *pkt_num,
                                 time_sent,
+                                is_retransmissible: in_flight &&
+                                    has_data &&
+                                    !is_pmtud_probe,
                             });
 
                             self.acked_frames.extend(frames);
@@ -298,6 +322,7 @@ impl RecoveryEpoch {
                 if loss_by_time || loss_by_pkt {
                     if let SentStatus::Sent {
                         in_flight,
+                        has_data,
                         sent_bytes,
                         frames,
                         is_pmtud_probe,
@@ -322,6 +347,7 @@ impl RecoveryEpoch {
                         newly_lost.push(Lost {
                             packet_number: *pkt_num,
                             bytes_lost: sent_bytes,
+                            is_retransmissible: in_flight && has_data,
                         });
                     }
                 } else {
@@ -519,11 +545,12 @@ impl GRecovery {
                     params,
                 ))
             },
-            CongestionControlAlgorithm::Brutal => GccSender::Brutal(Brutal::new(
-                recovery_config.brutal_rate_bps,
-                recovery_config.initial_rtt,
-                recovery_config.max_send_udp_payload_size,
-            )),
+            CongestionControlAlgorithm::Brutal =>
+                GccSender::Brutal(Brutal::from_bytes_per_sec(
+                    recovery_config.brutal_rate_bps / 8,
+                    recovery_config.initial_rtt,
+                    recovery_config.max_send_udp_payload_size,
+                )),
             _ => return None,
         };
 
@@ -558,6 +585,24 @@ impl GRecovery {
 
             newly_acked: Vec::new(),
             lost_reuse: Vec::new(),
+        })
+    }
+
+    pub(crate) fn enable_brutal(&mut self, bytes_per_sec: u64) {
+        let sender = GccSender::Brutal(Brutal::from_bytes_per_sec(
+            bytes_per_sec,
+            self.rtt_stats.rtt(),
+            self.pacer.mss,
+        ));
+        self.time_sent_set_to_now = sender.time_sent_set_to_now();
+        self.pacer.replace_sender(sender);
+    }
+
+    pub(crate) fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
+        self.pacer.is_brutal().then(|| {
+            self.pacer
+                .pacing_rate(self.bytes_in_flight.get(), &self.rtt_stats)
+                .to_bytes_per_second()
         })
     }
 
@@ -1019,6 +1064,16 @@ impl RecoveryOps for GRecovery {
         self.detect_and_remove_lost_packets(epoch, now)
     }
 
+    fn on_path_abandoned(
+        &mut self, epoch: packet::Epoch, handshake_status: HandshakeStatus,
+        now: Instant,
+    ) {
+        let epoch = &mut self.epochs[epoch];
+        self.bytes_in_flight
+            .saturating_subtract(epoch.abandon(&mut self.pacer), now);
+        self.set_loss_detection_timer(handshake_status, now);
+    }
+
     fn loss_detection_timer(&self) -> Option<Instant> {
         self.loss_timer.time
     }
@@ -1281,6 +1336,7 @@ mod tests {
         let ack = Acked {
             pkt_num: 1,
             time_sent: now,
+            is_retransmissible: true,
         };
         r.pacer.on_packet_sent(now, 0, 1, 1200, true, &r.rtt_stats);
         r.pacer.on_congestion_event(
@@ -1310,14 +1366,14 @@ mod tests {
         let mut cfg = brutal_config();
         assert_eq!(cfg.cc_algorithm as u32, 6);
         let default = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
-        assert_eq!(default.cwnd(), 416_250); // 10 Mbps, 333 ms
+        assert_eq!(default.cwnd(), 832_500); // 2 * 10 Mbps * 333 ms
         cfg.set_initial_rtt(Duration::from_millis(200));
         cfg.set_brutal_rate_bps(8_000_000);
         cfg.set_max_pacing_rate(1); // Mbps; caps the pacer, not the window.
         let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
         let now = Instant::now();
         let rate = Bandwidth::from_mbits_per_second(8);
-        assert_eq!(r.cwnd(), 200_000);
+        assert_eq!(r.cwnd(), 400_000);
         assert_eq!(r.delivery_rate(), rate);
         assert_eq!(r.max_bandwidth(), Some(rate));
         let capped_rate = Bandwidth::from_mbits_per_second(1);
@@ -1326,6 +1382,7 @@ mod tests {
         let lost = [Lost {
             packet_number: 1,
             bytes_lost: 1200,
+            is_retransmissible: true,
         }];
         r.pacer.on_packet_sent(now, 0, 1, 1200, true, &r.rtt_stats);
         r.pacer.on_congestion_event(
@@ -1339,7 +1396,7 @@ mod tests {
             &r.rtt_stats,
             &mut r.recovery_stats,
         );
-        assert_eq!(r.cwnd(), 200_000);
+        assert_eq!(r.cwnd(), 400_000);
         assert_eq!(r.pacer.pacing_rate(0, &r.rtt_stats), capped_rate);
 
         r.rtt_stats.update_rtt(
@@ -1359,8 +1416,213 @@ mod tests {
             &r.rtt_stats,
             &mut r.recovery_stats,
         );
-        assert_eq!(r.cwnd(), 80_000);
+        assert_eq!(r.cwnd(), 160_000);
         assert_eq!(r.delivery_rate(), rate);
+    }
+
+    #[test]
+    fn enable_brutal_switches_from_bbr_and_preserves_rtt() {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        cfg.set_initial_rtt(Duration::from_millis(100));
+        cfg.set_max_pacing_rate(8); // 8 Mbps = 1_000_000 B/s
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+        // Send packets under BBR to populate burst/lumpy/release state.
+        for pn in 0..60 {
+            r.pacer.on_packet_sent(
+                now,
+                pn as usize * 1200,
+                pn,
+                1200,
+                true,
+                &r.rtt_stats,
+            );
+        }
+        r.rtt_stats.update_rtt(
+            Duration::from_millis(50),
+            Duration::ZERO,
+            now,
+            true,
+        );
+        assert_eq!(r.brutal_rate_bytes_per_sec(), None);
+        r.enable_brutal(2_500_000);
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(1_000_000));
+        assert_eq!(r.cwnd(), 250_000); // 2 * 2_500_000 * 50 ms
+        assert_eq!(r.delivery_rate().to_bytes_per_second(), 2_500_000);
+        let release = r.get_next_release_time();
+        assert!(!release.can_burst());
+        assert_eq!(release.time(now), None);
+        // Losses of pre-switch BBR packets are ignored by Brutal's tracker.
+        let pre_lost: Vec<_> = (0..60).map(|pn| make_lost(pn, 1200)).collect();
+        pacer_event(&mut r, now, 60 * 1200, 0, &[], &pre_lost);
+        assert_eq!(r.delivery_rate().to_bytes_per_second(), 2_500_000);
+    }
+
+    fn make_ack(pkt_num: u64, time_sent: Instant) -> Acked {
+        Acked {
+            pkt_num,
+            time_sent,
+            is_retransmissible: true,
+        }
+    }
+
+    fn make_lost(packet_number: u64, bytes_lost: usize) -> Lost {
+        Lost {
+            packet_number,
+            bytes_lost,
+            is_retransmissible: true,
+        }
+    }
+
+    fn pacer_event(
+        r: &mut GRecovery, at: Instant, prior: usize, in_flight: usize,
+        acked: &[Acked], lost: &[Lost],
+    ) {
+        r.pacer.on_congestion_event(
+            !acked.is_empty(),
+            prior,
+            in_flight,
+            at,
+            acked,
+            lost,
+            0,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+    }
+
+    fn send_pacer_range(
+        r: &mut GRecovery, now: Instant, acked: std::ops::Range<u64>,
+        lost: std::ops::Range<u64>,
+    ) {
+        for pn in acked.clone().chain(lost.clone()) {
+            r.pacer.on_packet_sent(now, 0, pn, 1200, true, &r.rtt_stats);
+        }
+        let acked: Vec<_> = acked.map(|pn| make_ack(pn, now)).collect();
+        let lost: Vec<_> = lost.map(|pn| make_lost(pn, 1200)).collect();
+        let prior = (acked.len() + lost.len()) * 1200;
+        pacer_event(r, now, prior, 0, &acked, &lost);
+    }
+
+    #[test]
+    fn enable_brutal_resets_time_sent_set_to_now_and_supports_rate_updates() {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        cfg.set_initial_rtt(Duration::from_millis(50));
+        cfg.set_custom_bbr_params(crate::BbrParams {
+            time_sent_set_to_now: Some(false),
+            ..Default::default()
+        });
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        assert!(!r.time_sent_set_to_now);
+
+        r.enable_brutal(2_500_000);
+        assert!(r.time_sent_set_to_now);
+
+        // Verify `on_packet_sent` records `now` rather than a future pacer
+        // release deadline when measuring RTT after switching to Brutal.
+        let now = Instant::now();
+        let hs = HandshakeStatus {
+            has_handshake_keys: true,
+            peer_verified_address: true,
+            completed: true,
+        };
+        for pkt_num in 0..3 {
+            if pkt_num == 2 {
+                assert!(r.get_next_release_time().time(now).is_some());
+            }
+            let pkt = Sent {
+                pkt_num,
+                frames: SmallVec::new(),
+                time_sent: now,
+                time_acked: None,
+                time_lost: None,
+                size: 1200,
+                ack_eliciting: true,
+                in_flight: true,
+                delivered: 0,
+                delivered_time: now,
+                first_sent_time: now,
+                is_app_limited: false,
+                tx_in_flight: 0,
+                lost: 0,
+                has_data: true,
+                is_pmtud_probe: false,
+            };
+            r.on_packet_sent(pkt, packet::Epoch::Application, hs, now, "t");
+        }
+        let mut acked = RangeSet::default();
+        acked.insert(0..3);
+        r.on_ack_received(
+            &acked,
+            0,
+            packet::Epoch::Application,
+            hs,
+            now + Duration::from_millis(40),
+            None,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(r.rtt(), Duration::from_millis(40));
+
+        // Repeated Brutal -> Brutal update replaces the rate, clears pending
+        // deadlines, and isolates pre-update in-flight packets.
+        for pn in 3..63 {
+            r.pacer.on_packet_sent(now, 0, pn, 1200, true, &r.rtt_stats);
+        }
+        r.enable_brutal(4_000_000);
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(4_000_000));
+        assert_eq!(r.cwnd(), 320_000); // 2 * 4_000_000 * 40 ms
+        assert_eq!(r.get_next_release_time().time(now), None);
+
+        let pre_lost: Vec<_> = (3..63).map(|pn| make_lost(pn, 1200)).collect();
+        pacer_event(&mut r, now, 60 * 1200, 0, &[], &pre_lost);
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(4_000_000));
+
+        send_pacer_range(&mut r, now, 63..103, 103..113);
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(5_000_000));
+    }
+
+    #[test]
+    fn brutal_early_flight_drain_preserves_pacing_deadline() {
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(5_000_000);
+        cfg.set_initial_rtt(Duration::from_micros(500));
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+
+        r.pacer.on_packet_sent(now, 0, 0, 1200, true, &r.rtt_stats);
+        r.pacer
+            .on_packet_sent(now, 1200, 1, 1200, true, &r.rtt_stats);
+        let deadline = r.get_next_release_time().time(now).unwrap();
+        assert!(!r.get_next_release_time().can_burst());
+
+        // Flight drains before the pacing deadline on a low-RTT link; Brutal
+        // has no unpaced burst allowance and must keep its pacing deadline.
+        let acks = [make_ack(0, now), make_ack(1, now)];
+        pacer_event(&mut r, now + Duration::from_micros(500), 2400, 0, &acks, &[
+        ]);
+        let after = r.get_next_release_time();
+        assert!(!after.can_burst());
+        assert_eq!(after.time(now), Some(deadline));
+    }
+
+    #[cfg(feature = "qlog")]
+    #[test]
+    fn enable_brutal_updates_qlog_cc_state() {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+        assert_ne!(r.state_str(now), "brutal");
+        assert!(r.get_updated_qlog_cc_state(now).is_some());
+
+        r.enable_brutal(2_500_000);
+        assert_eq!(r.state_str(now), "brutal");
+        assert_eq!(r.get_updated_qlog_cc_state(now), Some("brutal"));
+        assert_eq!(r.get_updated_qlog_cc_state(now), None);
     }
 
     #[test]
@@ -1372,7 +1634,9 @@ mod tests {
         assert_eq!(r.cwnd(), 12_000);
         r.pmtud_update_max_datagram_size(1472);
         assert_eq!(r.cwnd(), 14_720);
-        let b = Brutal::new(u64::MAX, Duration::MAX, 1200);
+        r.pmtud_update_max_datagram_size(0);
+        assert_eq!(r.cwnd(), 10);
+        let b = Brutal::from_bytes_per_sec(u64::MAX, Duration::MAX, 1200);
         assert_eq!(b.get_congestion_window(), usize::MAX);
         assert!(b.can_send(usize::MAX - 1));
         assert!(b.is_cwnd_limited(usize::MAX));
@@ -1422,6 +1686,7 @@ mod tests {
         let acked: [Acked; 9] = std::array::from_fn(|i| Acked {
             pkt_num: i as u64,
             time_sent: sent_at(i as u64),
+            is_retransmissible: true,
         });
         r.pacer.on_congestion_event(
             true,
@@ -1481,6 +1746,7 @@ mod tests {
             &[Lost {
                 packet_number: 9,
                 bytes_lost: MSS,
+                is_retransmissible: true,
             }],
             10,
             &r.rtt_stats,
@@ -1512,6 +1778,7 @@ mod tests {
             &[Acked {
                 pkt_num: 1,
                 time_sent: now,
+                is_retransmissible: true,
             }],
             &[],
             2,
@@ -1529,6 +1796,115 @@ mod tests {
         assert_eq!(
             r.get_next_release_time().time(now),
             Some(deadline + Duration::from_micros(192))
+        );
+    }
+
+    #[test]
+    fn brutal_preserves_late_wakeup_credit_under_loss() {
+        const MSS: usize = 1200;
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(5_000_000);
+        cfg.set_initial_rtt(Duration::from_millis(20));
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let start = Instant::now();
+        let mut next_pn = 50u64;
+        let send_pkt = |r: &mut GRecovery, at, in_flight, pn| {
+            r.pacer
+                .on_packet_sent(at, in_flight, pn, MSS, true, &r.rtt_stats);
+        };
+
+        // Warm up the 50-sample loss window (20% loss) to +25% (781_250 B/s)
+        // and let warmup pacer debt clear before measuring.
+        send_pacer_range(&mut r, start, 0..40, 40..50);
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(781_250));
+        let mut now = r.get_next_release_time().time(start).unwrap_or(start) +
+            Duration::from_millis(10);
+
+        // Verify a single loss event does not wipe late-wakeup credit.
+        for i in 0..2 {
+            send_pkt(&mut r, now, i * MSS, next_pn);
+            next_pn += 1;
+        }
+        let deadline = r.get_next_release_time().time(now).unwrap();
+        let spacing = r
+            .pacer
+            .pacing_rate(2 * MSS, &r.rtt_stats)
+            .transfer_time(MSS as u64);
+        let late = deadline + Duration::from_micros(700);
+        pacer_event(&mut r, late, 2 * MSS, MSS, &[], &[make_lost(
+            next_pn - 1,
+            MSS,
+        )]);
+        assert_eq!(r.get_next_release_time().time(start), Some(deadline));
+        send_pkt(&mut r, late, MSS, next_pn);
+        next_pn += 1;
+        assert_eq!(
+            r.get_next_release_time().time(start),
+            Some(deadline + spacing)
+        );
+
+        // Measure 1 second of backlogged sending under 1 ms pacing granularity,
+        // late wakeups, and continuous 20% packet loss.
+        now = r.get_next_release_time().time(late).unwrap_or(late) +
+            Duration::from_millis(10);
+        let end = now + Duration::from_secs(1);
+        let mut in_flight = VecDeque::new();
+        let (mut acked, mut lost) = (Vec::new(), Vec::new());
+        let mut sent_during_window = 0u64;
+        for _ in 0..2 {
+            send_pkt(&mut r, now, in_flight.len() * MSS, next_pn);
+            in_flight.push_back((next_pn, now));
+            next_pn += 1;
+        }
+
+        loop {
+            let release = r.get_next_release_time();
+            if let Some(at) = release.time(now).filter(|_| !release.can_burst()) {
+                now = at +
+                    Duration::from_micros(
+                        1100 + (sent_during_window % 3) * 200,
+                    );
+            }
+            if now >= end {
+                break;
+            }
+
+            acked.clear();
+            lost.clear();
+            let prior = in_flight.len() * MSS;
+            while in_flight.front().is_some_and(|&(_, sent)| {
+                now.saturating_duration_since(sent) >= Duration::from_millis(20)
+            }) {
+                let (pn, sent) = in_flight.pop_front().unwrap();
+                if pn % 5 == 0 {
+                    lost.push(make_lost(pn, MSS));
+                } else {
+                    acked.push(make_ack(pn, sent));
+                }
+            }
+            if !acked.is_empty() || !lost.is_empty() {
+                pacer_event(
+                    &mut r,
+                    now,
+                    prior,
+                    in_flight.len() * MSS,
+                    &acked,
+                    &lost,
+                );
+            }
+
+            send_pkt(&mut r, now, in_flight.len() * MSS, next_pn);
+            in_flight.push_back((next_pn, now));
+            next_pn += 1;
+            sent_during_window += 1;
+        }
+
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(781_250));
+        let bytes_sent = sent_during_window * MSS as u64;
+        assert!(
+            (740_000..=810_000).contains(&bytes_sent),
+            "expected ~781_250 B/s under 20% loss, sent {bytes_sent} B/s"
         );
     }
 
