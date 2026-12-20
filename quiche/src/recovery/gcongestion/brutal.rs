@@ -118,9 +118,7 @@ impl Delivery {
     }
 }
 
-/// Hysteria2 Brutal sender, paced at the configured rate divided by the recent
-/// ACK ratio (floored at 0.8, up to +25%), with a two-BDP window floored at 10
-/// MSS.
+/// Loss-compensated Brutal sender (`CongestionControlAlgorithm::Brutal`).
 #[derive(Debug)]
 pub(crate) struct Brutal {
     base_rate_bytes_per_sec: u64,

@@ -5986,12 +5986,18 @@ impl<F: BufFactory> Connection<F> {
     }
 
     /// Switches this connection's congestion controller to Brutal at
-    /// `bytes_per_sec` bytes per second.
+    /// `bytes_per_sec` **bytes per second** (unlike
+    /// [`Config::set_brutal_rate_bps()`], which takes bits per second).
     ///
     /// Requires pacing to be enabled, the connection to use gcongestion
     /// (`Bbr2Gcongestion` or `Brutal`), and `bytes_per_sec` to be non-zero
-    /// and representable in bits per second (`<= u64::MAX / 8`). Preserves
-    /// in-flight packet tracking and measured RTT on existing paths.
+    /// and representable in bits per second (`<= u64::MAX / 8`); otherwise
+    /// returns [`Error::InvalidState`] without modifying state. Preserves
+    /// in-flight packet tracking and measured RTT on existing paths. Calling
+    /// this again on Brutal updates the rate and resets the 5-second
+    /// loss-compensation window and pending pacing deadline. High-BDP 2xBDP
+    /// windows may also require raising
+    /// [`Config::set_max_outstanding_sent_packets()`].
     pub fn enable_brutal(&mut self, bytes_per_sec: u64) -> Result<()> {
         let rate_bps = bytes_per_sec
             .checked_mul(8)
@@ -6020,7 +6026,8 @@ impl<F: BufFactory> Connection<F> {
 
     /// Returns the active Brutal pacing rate in bytes per second (respecting
     /// `max_pacing_rate` when pacing is enabled), or `None` if the active path
-    /// is not using Brutal.
+    /// is not using Brutal. Expiration of the 5-second loss-compensation
+    /// window takes effect on the next send or recovery event.
     #[inline]
     pub fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
         self.paths
