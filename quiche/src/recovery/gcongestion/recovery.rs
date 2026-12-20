@@ -1454,25 +1454,55 @@ mod tests {
         assert!(!release.can_burst());
         assert_eq!(release.time(now), None);
         // Losses of pre-switch BBR packets are ignored by Brutal's tracker.
-        let pre_switch_lost: Vec<Lost> = (0..60)
-            .map(|pn| Lost {
-                packet_number: pn,
-                bytes_lost: 1200,
-                is_retransmissible: true,
-            })
-            .collect();
+        let pre_lost: Vec<_> = (0..60).map(|pn| make_lost(pn, 1200)).collect();
+        pacer_event(&mut r, now, 60 * 1200, 0, &[], &pre_lost);
+        assert_eq!(r.delivery_rate().to_bytes_per_second(), 2_500_000);
+    }
+
+    fn make_ack(pkt_num: u64, time_sent: Instant) -> Acked {
+        Acked {
+            pkt_num,
+            time_sent,
+            is_retransmissible: true,
+        }
+    }
+
+    fn make_lost(packet_number: u64, bytes_lost: usize) -> Lost {
+        Lost {
+            packet_number,
+            bytes_lost,
+            is_retransmissible: true,
+        }
+    }
+
+    fn pacer_event(
+        r: &mut GRecovery, at: Instant, prior: usize, in_flight: usize,
+        acked: &[Acked], lost: &[Lost],
+    ) {
         r.pacer.on_congestion_event(
-            false,
-            60 * 1200,
+            !acked.is_empty(),
+            prior,
+            in_flight,
+            at,
+            acked,
+            lost,
             0,
-            now,
-            &[],
-            &pre_switch_lost,
-            60,
             &r.rtt_stats,
             &mut r.recovery_stats,
         );
-        assert_eq!(r.delivery_rate().to_bytes_per_second(), 2_500_000);
+    }
+
+    fn send_pacer_range(
+        r: &mut GRecovery, now: Instant, acked: std::ops::Range<u64>,
+        lost: std::ops::Range<u64>,
+    ) {
+        for pn in acked.clone().chain(lost.clone()) {
+            r.pacer.on_packet_sent(now, 0, pn, 1200, true, &r.rtt_stats);
+        }
+        let acked: Vec<_> = acked.map(|pn| make_ack(pn, now)).collect();
+        let lost: Vec<_> = lost.map(|pn| make_lost(pn, 1200)).collect();
+        let prior = (acked.len() + lost.len()) * 1200;
+        pacer_event(r, now, prior, 0, &acked, &lost);
     }
 
     #[test]
@@ -1498,28 +1528,30 @@ mod tests {
             peer_verified_address: true,
             completed: true,
         };
-        let make_sent = |pkt_num: u64| Sent {
-            pkt_num,
-            frames: SmallVec::new(),
-            time_sent: now,
-            time_acked: None,
-            time_lost: None,
-            size: 1200,
-            ack_eliciting: true,
-            in_flight: true,
-            delivered: 0,
-            delivered_time: now,
-            first_sent_time: now,
-            is_app_limited: false,
-            tx_in_flight: 0,
-            lost: 0,
-            has_data: true,
-            is_pmtud_probe: false,
-        };
-        r.on_packet_sent(make_sent(0), packet::Epoch::Application, hs, now, "t");
-        r.on_packet_sent(make_sent(1), packet::Epoch::Application, hs, now, "t");
-        assert!(r.get_next_release_time().time(now).is_some());
-        r.on_packet_sent(make_sent(2), packet::Epoch::Application, hs, now, "t");
+        for pkt_num in 0..3 {
+            if pkt_num == 2 {
+                assert!(r.get_next_release_time().time(now).is_some());
+            }
+            let pkt = Sent {
+                pkt_num,
+                frames: SmallVec::new(),
+                time_sent: now,
+                time_acked: None,
+                time_lost: None,
+                size: 1200,
+                ack_eliciting: true,
+                in_flight: true,
+                delivered: 0,
+                delivered_time: now,
+                first_sent_time: now,
+                is_app_limited: false,
+                tx_in_flight: 0,
+                lost: 0,
+                has_data: true,
+                is_pmtud_probe: false,
+            };
+            r.on_packet_sent(pkt, packet::Epoch::Application, hs, now, "t");
+        }
         let mut acked = RangeSet::default();
         acked.insert(0..3);
         r.on_ack_received(
@@ -1544,65 +1576,11 @@ mod tests {
         assert_eq!(r.cwnd(), 320_000); // 2 * 4_000_000 * 40 ms
         assert_eq!(r.get_next_release_time().time(now), None);
 
-        let pre_update_lost: Vec<Lost> = (3..63)
-            .map(|packet_number| Lost {
-                packet_number,
-                bytes_lost: 1200,
-                is_retransmissible: true,
-            })
-            .collect();
-        r.pacer.on_congestion_event(
-            false,
-            60 * 1200,
-            0,
-            now,
-            &[],
-            &pre_update_lost,
-            63,
-            &r.rtt_stats,
-            &mut r.recovery_stats,
-        );
+        let pre_lost: Vec<_> = (3..63).map(|pn| make_lost(pn, 1200)).collect();
+        pacer_event(&mut r, now, 60 * 1200, 0, &[], &pre_lost);
         assert_eq!(r.brutal_rate_bytes_per_sec(), Some(4_000_000));
 
-        let post_acked: Vec<Acked> = (63..103)
-            .map(|pkt_num| {
-                r.pacer
-                    .on_packet_sent(now, 0, pkt_num, 1200, true, &r.rtt_stats);
-                Acked {
-                    pkt_num,
-                    time_sent: now,
-                    is_retransmissible: true,
-                }
-            })
-            .collect();
-        let post_lost: Vec<Lost> = (103..113)
-            .map(|packet_number| {
-                r.pacer.on_packet_sent(
-                    now,
-                    0,
-                    packet_number,
-                    1200,
-                    true,
-                    &r.rtt_stats,
-                );
-                Lost {
-                    packet_number,
-                    bytes_lost: 1200,
-                    is_retransmissible: true,
-                }
-            })
-            .collect();
-        r.pacer.on_congestion_event(
-            false,
-            50 * 1200,
-            0,
-            now,
-            &post_acked,
-            &post_lost,
-            113,
-            &r.rtt_stats,
-            &mut r.recovery_stats,
-        );
+        send_pacer_range(&mut r, now, 63..103, 103..113);
         assert_eq!(r.brutal_rate_bytes_per_sec(), Some(5_000_000));
     }
 
@@ -1623,28 +1601,9 @@ mod tests {
 
         // Flight drains before the pacing deadline on a low-RTT link; Brutal
         // has no unpaced burst allowance and must keep its pacing deadline.
-        r.pacer.on_congestion_event(
-            true,
-            2400,
-            0,
-            now + Duration::from_micros(500),
-            &[
-                Acked {
-                    pkt_num: 0,
-                    time_sent: now,
-                    is_retransmissible: true,
-                },
-                Acked {
-                    pkt_num: 1,
-                    time_sent: now,
-                    is_retransmissible: true,
-                },
-            ],
-            &[],
-            2,
-            &r.rtt_stats,
-            &mut r.recovery_stats,
-        );
+        let acks = [make_ack(0, now), make_ack(1, now)];
+        pacer_event(&mut r, now + Duration::from_micros(500), 2400, 0, &acks, &[
+        ]);
         let after = r.get_next_release_time();
         assert!(!after.can_burst());
         assert_eq!(after.time(now), Some(deadline));
@@ -1675,6 +1634,8 @@ mod tests {
         assert_eq!(r.cwnd(), 12_000);
         r.pmtud_update_max_datagram_size(1472);
         assert_eq!(r.cwnd(), 14_720);
+        r.pmtud_update_max_datagram_size(0);
+        assert_eq!(r.cwnd(), 10);
         let b = Brutal::from_bytes_per_sec(u64::MAX, Duration::MAX, 1200);
         assert_eq!(b.get_congestion_window(), usize::MAX);
         assert!(b.can_send(usize::MAX - 1));
@@ -1847,113 +1808,52 @@ mod tests {
         cfg.set_pacing_granularity(Duration::from_millis(1));
         let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
         let start = Instant::now();
-        let mut now = start;
-        let mut next_pn = 0u64;
-        let mut in_flight = VecDeque::new();
+        let mut next_pn = 50u64;
+        let send_pkt = |r: &mut GRecovery, at, in_flight, pn| {
+            r.pacer
+                .on_packet_sent(at, in_flight, pn, MSS, true, &r.rtt_stats);
+        };
 
-        for i in 0..50u64 {
-            let sent = now + Duration::from_micros(i * 100);
-            r.pacer.on_packet_sent(
-                sent,
-                i as usize * MSS,
-                next_pn,
-                MSS,
-                true,
-                &r.rtt_stats,
-            );
-            in_flight.push_back((next_pn, sent));
-            next_pn += 1;
-        }
-        now += Duration::from_millis(20);
-        let mut acked = Vec::new();
-        let mut lost = Vec::new();
-        for (pn, sent) in in_flight.drain(..) {
-            if pn % 5 == 0 {
-                lost.push(Lost {
-                    packet_number: pn,
-                    bytes_lost: MSS,
-                    is_retransmissible: true,
-                });
-            } else {
-                acked.push(Acked {
-                    pkt_num: pn,
-                    time_sent: sent,
-                    is_retransmissible: true,
-                });
-            }
-        }
-        r.pacer.on_congestion_event(
-            true,
-            50 * MSS,
-            0,
-            now,
-            &acked,
-            &lost,
-            next_pn,
-            &r.rtt_stats,
-            &mut r.recovery_stats,
-        );
+        // Warm up the 50-sample loss window (20% loss) to +25% (781_250 B/s)
+        // and let warmup pacer debt clear before measuring.
+        send_pacer_range(&mut r, start, 0..40, 40..50);
         assert_eq!(r.brutal_rate_bytes_per_sec(), Some(781_250));
-
-        // Let the warmup pacer debt clear before measuring the backlogged
-        // second so neither side starts with artificial credit or debt.
-        if let Some(at) = r.get_next_release_time().time(now) {
-            now = at + Duration::from_millis(10);
-        }
+        let mut now = r.get_next_release_time().time(start).unwrap_or(start) +
+            Duration::from_millis(10);
 
         // Verify a single loss event does not wipe late-wakeup credit.
-        r.pacer
-            .on_packet_sent(now, 0, next_pn, MSS, true, &r.rtt_stats);
-        next_pn += 1;
-        r.pacer
-            .on_packet_sent(now, MSS, next_pn, MSS, true, &r.rtt_stats);
-        let probe_pn = next_pn;
-        next_pn += 1;
+        for i in 0..2 {
+            send_pkt(&mut r, now, i * MSS, next_pn);
+            next_pn += 1;
+        }
         let deadline = r.get_next_release_time().time(now).unwrap();
         let spacing = r
             .pacer
             .pacing_rate(2 * MSS, &r.rtt_stats)
             .transfer_time(MSS as u64);
         let late = deadline + Duration::from_micros(700);
-        r.pacer.on_congestion_event(
-            false,
-            2 * MSS,
+        pacer_event(&mut r, late, 2 * MSS, MSS, &[], &[make_lost(
+            next_pn - 1,
             MSS,
-            late,
-            &[],
-            &[Lost {
-                packet_number: probe_pn,
-                bytes_lost: MSS,
-                is_retransmissible: true,
-            }],
-            next_pn,
-            &r.rtt_stats,
-            &mut r.recovery_stats,
-        );
+        )]);
         assert_eq!(r.get_next_release_time().time(start), Some(deadline));
-        r.pacer
-            .on_packet_sent(late, MSS, next_pn, MSS, true, &r.rtt_stats);
+        send_pkt(&mut r, late, MSS, next_pn);
         next_pn += 1;
         assert_eq!(
             r.get_next_release_time().time(start),
             Some(deadline + spacing)
         );
 
-        // Start a fresh 1-second backlogged measurement with 1 ms granularity,
+        // Measure 1 second of backlogged sending under 1 ms pacing granularity,
         // late wakeups, and continuous 20% packet loss.
         now = r.get_next_release_time().time(late).unwrap_or(late) +
             Duration::from_millis(10);
         let end = now + Duration::from_secs(1);
+        let mut in_flight = VecDeque::new();
+        let (mut acked, mut lost) = (Vec::new(), Vec::new());
         let mut sent_during_window = 0u64;
         for _ in 0..2 {
-            r.pacer.on_packet_sent(
-                now,
-                in_flight.len() * MSS,
-                next_pn,
-                MSS,
-                true,
-                &r.rtt_stats,
-            );
+            send_pkt(&mut r, now, in_flight.len() * MSS, next_pn);
             in_flight.push_back((next_pn, now));
             next_pn += 1;
         }
@@ -1973,49 +1873,28 @@ mod tests {
             acked.clear();
             lost.clear();
             let prior = in_flight.len() * MSS;
-            while let Some(&(_, sent)) = in_flight.front() {
-                if now.saturating_duration_since(sent) < Duration::from_millis(20)
-                {
-                    break;
-                }
+            while in_flight.front().is_some_and(|&(_, sent)| {
+                now.saturating_duration_since(sent) >= Duration::from_millis(20)
+            }) {
                 let (pn, sent) = in_flight.pop_front().unwrap();
                 if pn % 5 == 0 {
-                    lost.push(Lost {
-                        packet_number: pn,
-                        bytes_lost: MSS,
-                        is_retransmissible: true,
-                    });
+                    lost.push(make_lost(pn, MSS));
                 } else {
-                    acked.push(Acked {
-                        pkt_num: pn,
-                        time_sent: sent,
-                        is_retransmissible: true,
-                    });
+                    acked.push(make_ack(pn, sent));
                 }
             }
             if !acked.is_empty() || !lost.is_empty() {
-                let bytes_in_flight = in_flight.len() * MSS;
-                r.pacer.on_congestion_event(
-                    false,
-                    prior,
-                    bytes_in_flight,
+                pacer_event(
+                    &mut r,
                     now,
+                    prior,
+                    in_flight.len() * MSS,
                     &acked,
                     &lost,
-                    in_flight.front().map_or(next_pn, |&(pn, _)| pn),
-                    &r.rtt_stats,
-                    &mut r.recovery_stats,
                 );
             }
 
-            r.pacer.on_packet_sent(
-                now,
-                in_flight.len() * MSS,
-                next_pn,
-                MSS,
-                true,
-                &r.rtt_stats,
-            );
+            send_pkt(&mut r, now, in_flight.len() * MSS, next_pn);
             in_flight.push_back((next_pn, now));
             next_pn += 1;
             sent_during_window += 1;

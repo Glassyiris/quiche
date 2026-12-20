@@ -250,6 +250,8 @@ impl CongestionControl for Brutal {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
 
     struct BrutalHarness {
@@ -259,9 +261,9 @@ mod tests {
     }
 
     impl BrutalHarness {
-        fn new(rate_bytes_per_sec: u64, srtt: Duration, mss: usize) -> Self {
+        fn new(rate: u64, srtt: Duration, mss: usize) -> Self {
             Self {
-                cc: Brutal::from_bytes_per_sec(rate_bytes_per_sec, srtt, mss),
+                cc: Brutal::from_bytes_per_sec(rate, srtt, mss),
                 rtt_stats: RttStats::new(srtt, Duration::ZERO),
                 stats: RecoveryStats::default(),
             }
@@ -285,24 +287,37 @@ mod tests {
             );
         }
 
+        fn event_ranges(
+            &mut self, at: Instant, acked: Range<u64>, lost: Range<u64>,
+        ) {
+            let acked: Vec<_> = acked
+                .map(|pkt_num| Acked {
+                    pkt_num,
+                    time_sent: at,
+                    is_retransmissible: true,
+                })
+                .collect();
+            let lost: Vec<_> = lost
+                .map(|packet_number| Lost {
+                    packet_number,
+                    bytes_lost: 1200,
+                    is_retransmissible: true,
+                })
+                .collect();
+            self.event(at, &acked, &lost);
+        }
+
+        fn send_and_event(
+            &mut self, at: Instant, acked: Range<u64>, lost: Range<u64>,
+        ) {
+            for pn in acked.clone().chain(lost.clone()) {
+                self.send(at, pn, true);
+            }
+            self.event_ranges(at, acked, lost);
+        }
+
         fn rate(&self) -> u64 {
             self.cc.max_bandwidth().to_bytes_per_second()
-        }
-    }
-
-    fn ack(pn: u64, at: Instant, retransmissible: bool) -> Acked {
-        Acked {
-            pkt_num: pn,
-            time_sent: at,
-            is_retransmissible: retransmissible,
-        }
-    }
-
-    fn lost(pn: u64, retransmissible: bool) -> Lost {
-        Lost {
-            packet_number: pn,
-            bytes_lost: 1200,
-            is_retransmissible: retransmissible,
         }
     }
 
@@ -320,116 +335,49 @@ mod tests {
     }
 
     #[test]
-    fn cached_cwnd_updates_on_rate_srtt_and_mss_changes() {
-        let now = Instant::now();
+    fn requires_fifty_samples_rolls_buckets_and_decays_on_send() {
+        let t0 = Instant::now();
         let mut h =
             BrutalHarness::new(1_000_000, Duration::from_millis(100), 1200);
         assert_eq!(h.cc.get_congestion_window(), 200_000);
 
-        // RTT increase refreshes cached 2*BDP window.
-        h.rtt_stats.update_rtt(
-            Duration::from_millis(200),
-            Duration::ZERO,
-            now,
-            true,
-        );
-        h.event(now, &[], &[]);
-        assert_eq!(h.cc.get_congestion_window(), 400_000);
-
-        // Loss compensation scales both pacing rate and cached cwnd by +25%.
-        let acked: Vec<_> = (0..40)
-            .map(|pn| {
-                h.send(now, pn, true);
-                ack(pn, now, true)
-            })
-            .collect();
-        let losses: Vec<_> = (40..50)
-            .map(|pn| {
-                h.send(now, pn, true);
-                lost(pn, true)
-            })
-            .collect();
-        h.event(now, &acked, &losses);
-        assert_eq!(h.rate(), 1_250_000);
-        assert_eq!(h.cc.get_congestion_window(), 500_000);
-
-        // Idle >= 5s decays both rate and cached cwnd on next packet send.
-        h.send(now + Duration::from_secs(5), 50, true);
-        assert_eq!(h.rate(), 1_000_000);
-        assert_eq!(h.cc.get_congestion_window(), 400_000);
-
-        // MSS updates refresh the 10 * mss floor when BDP is below the floor.
-        let mut low = BrutalHarness::new(1, Duration::from_millis(10), 1200);
-        assert_eq!(low.cc.get_congestion_window(), 12_000);
-        low.cc.update_mss(1472);
-        assert_eq!(low.cc.get_congestion_window(), 14_720);
-        low.cc.update_mss(0);
-        assert_eq!(low.cc.get_congestion_window(), 10);
-    }
-
-    #[test]
-    fn requires_fifty_samples_rolls_buckets_and_decays_on_send() {
-        let t0 = Instant::now();
-        let mut h = BrutalHarness::new(1000, Duration::from_millis(20), 1200);
-
         // 49 samples remain below MIN_SAMPLES = 50.
-        for pn in 0..50 {
-            h.send(t0, pn, true);
-        }
-        let acked: Vec<_> = (0..45).map(|pn| ack(pn, t0, true)).collect();
-        let losses: Vec<_> = (45..49).map(|pn| lost(pn, true)).collect();
-        h.event(t0, &acked, &losses);
-        assert_eq!(h.rate(), 1000);
+        h.send_and_event(t0, 0..45, 45..49);
+        assert_eq!(h.rate(), 1_000_000);
 
-        // 50th sample (45/50 = 90% ack rate) activates compensation.
-        h.event(t0, &[], &[lost(49, true)]);
-        assert_eq!(h.rate(), 1111);
+        // 50th sample (45/50 = 90% ack rate) scales rate and cached cwnd.
+        h.send_and_event(t0, 0..0, 49..50);
+        assert_eq!(h.rate(), 1_111_111);
+        assert_eq!(h.cc.get_congestion_window(), 222_222);
 
         // Add 50 clean ACKs at t0 + 2s: 95/100 across buckets 0 and 2.
-        let t2 = t0 + Duration::from_secs(2);
-        let clean: Vec<_> = (50..100)
-            .map(|pn| {
-                h.send(t2, pn, true);
-                ack(pn, t2, true)
-            })
-            .collect();
-        h.event(t2, &clean, &[]);
-        assert_eq!(h.rate(), 1052);
+        h.send_and_event(t0 + Duration::from_secs(2), 50..100, 0..0);
+        assert_eq!(h.rate(), 1_052_631);
 
         // At t0 + 4s, bucket 0 has not expired yet.
         h.send(t0 + Duration::from_secs(4), 100, true);
-        assert_eq!(h.rate(), 1052);
+        assert_eq!(h.rate(), 1_052_631);
 
         // Incremental 1s step to t0 + 5s expires bucket 0 while keeping bucket
         // 2.
         let t5 = t0 + Duration::from_secs(5);
         h.send(t5, 101, true);
-        assert_eq!(h.rate(), 1000);
+        assert_eq!(h.rate(), 1_000_000);
+        assert_eq!(h.cc.get_congestion_window(), 200_000);
 
         // Re-enter compensation at t0 + 5s (90/100 across buckets 2 and 0),
-        // then decay via >= 5s idle send without any congestion event.
-        let acked: Vec<_> = (102..142)
-            .map(|pn| {
-                h.send(t5, pn, true);
-                ack(pn, t5, true)
-            })
-            .collect();
-        let losses: Vec<_> = (142..152)
-            .map(|pn| {
-                h.send(t5, pn, true);
-                lost(pn, true)
-            })
-            .collect();
-        h.event(t5, &acked, &losses);
-        assert_eq!(h.rate(), 1111);
+        // then decay both rate and cached cwnd via >= 5s idle send.
+        h.send_and_event(t5, 102..142, 142..152);
+        assert_eq!(h.rate(), 1_111_111);
+        assert_eq!(h.cc.get_congestion_window(), 222_222);
 
         h.send(t5 + Duration::from_secs(5), 152, true);
-        assert_eq!(h.rate(), 1000);
+        assert_eq!(h.rate(), 1_000_000);
+        assert_eq!(h.cc.get_congestion_window(), 200_000);
 
         // Non-monotonic timestamps must not panic or corrupt window state.
-        h.send(t0, 153, true);
-        h.event(t0, &[ack(153, t0, true)], &[]);
-        assert_eq!(h.rate(), 1000);
+        h.send_and_event(t0, 153..154, 0..0);
+        assert_eq!(h.rate(), 1_000_000);
     }
 
     #[test]
@@ -439,33 +387,26 @@ mod tests {
 
         // Feedback before any retransmissible post-switch packet is ignored,
         // and non-retransmissible sends do not latch first_pn.
-        let pre_init_lost: Vec<_> = (0..60).map(|pn| lost(pn, true)).collect();
         h.send(now, 9, false);
-        h.event(now, &[], &pre_init_lost);
+        h.event_ranges(now, 0..0, 0..60);
         assert_eq!(h.rate(), 1000);
 
         // First retransmissible packet (pn = 10) establishes first_pn.
-        let acked: Vec<_> = (10..60)
-            .map(|pn| {
-                h.send(now, pn, true);
-                ack(pn, now, true)
-            })
-            .collect();
-        h.event(now, &acked, &[]);
+        h.send_and_event(now, 10..60, 0..0);
 
         // Pre-switch packet numbers and non-retransmissible packets (control,
         // ACK-only, PMTUD probes) are excluded from Brutal's loss window.
-        let ignored_lost = [lost(5, true), lost(60, false), lost(61, false)];
-        h.event(now, &[], &ignored_lost);
+        let ignored = [(5, true), (60, false), (61, false)].map(
+            |(packet_number, is_retransmissible)| Lost {
+                packet_number,
+                bytes_lost: 1200,
+                is_retransmissible,
+            },
+        );
+        h.event(now, &[], &ignored);
         assert_eq!(h.rate(), 1000);
 
-        let losses: Vec<_> = (62..87)
-            .map(|pn| {
-                h.send(now, pn, true);
-                lost(pn, true)
-            })
-            .collect();
-        h.event(now, &[], &losses);
+        h.send_and_event(now, 0..0, 62..87);
         assert_eq!(h.rate(), 1250);
         assert_eq!(h.cc.max_bandwidth().to_bits_per_second(), 10_000);
     }
@@ -481,16 +422,11 @@ mod tests {
         }
 
         // Earliest 50 in-flight packets (20% loss) remain tracked.
-        let early_acked: Vec<_> =
-            (100..140).map(|pn| ack(pn, now, true)).collect();
-        let early_lost: Vec<_> = (140..150).map(|pn| lost(pn, true)).collect();
-        h.event(now + rtt, &early_acked, &early_lost);
+        h.event_ranges(now + rtt, 100..140, 140..150);
         assert_eq!(h.rate(), 1250);
 
         // Latest 50 in-flight packets beyond 65,536 are tracked too (90/100).
-        let late_acked: Vec<_> =
-            (66_050..66_100).map(|pn| ack(pn, now, true)).collect();
-        h.event(now + rtt, &late_acked, &[]);
+        h.event_ranges(now + rtt, 66_050..66_100, 0..0);
         assert_eq!(h.rate(), 1111);
     }
 
@@ -509,13 +445,7 @@ mod tests {
             Duration::from_millis(100),
             1200,
         );
-        let losses: Vec<_> = (0..50)
-            .map(|pn| {
-                h.send(now, pn, true);
-                lost(pn, true)
-            })
-            .collect();
-        h.event(now, &[], &losses);
+        h.send_and_event(now, 0..0, 0..50);
         assert_eq!(h.rate(), MAX_RATE_BYTES_PER_SEC);
     }
 }
