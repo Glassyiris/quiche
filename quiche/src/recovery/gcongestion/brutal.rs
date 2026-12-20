@@ -36,15 +36,7 @@ use super::RttStats;
 
 const SAMPLE_SECONDS: usize = 5;
 const MIN_SAMPLES: u64 = 50;
-const PACKET_WORDS: usize = 512;
 const MAX_RATE_BYTES_PER_SEC: u64 = u64::MAX / 8;
-
-#[derive(Clone, Copy, Debug, Default)]
-struct PacketWord {
-    tag: u64,
-    bits: u64,
-    expires_at: u64,
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Outcomes {
@@ -52,15 +44,18 @@ struct Outcomes {
     lost: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct Delivery {
     epoch: Option<Instant>,
     second: u64,
     buckets: [Outcomes; SAMPLE_SECONDS],
-    sent: Option<Box<[PacketWord]>>,
 }
 
 impl Delivery {
+    fn bucket_index(second: u64) -> usize {
+        (second % SAMPLE_SECONDS as u64) as usize
+    }
+
     fn advance(&mut self, now: Instant) -> bool {
         let epoch = *self.epoch.get_or_insert(now);
         let second = now.saturating_duration_since(epoch).as_secs();
@@ -71,63 +66,36 @@ impl Delivery {
             self.buckets.fill(Outcomes::default());
         } else {
             for s in self.second + 1..=second {
-                self.buckets[s as usize % SAMPLE_SECONDS] = Outcomes::default();
+                self.buckets[Self::bucket_index(s)] = Outcomes::default();
             }
         }
         self.second = second;
         true
     }
 
-    fn sent(&mut self, pn: u64, rtt: Duration) {
-        let words = self.sent.get_or_insert_with(|| {
-            vec![PacketWord::default(); PACKET_WORDS].into_boxed_slice()
-        });
-        let tag = pn / u64::BITS as u64;
-        let word = &mut words[tag as usize % PACKET_WORDS];
-        if word.tag != tag || word.bits == 0 {
-            if word.bits != 0 && self.second < word.expires_at {
-                return;
-            }
-            *word = PacketWord {
-                tag,
-                bits: 0,
-                expires_at: self.second.saturating_add(
-                    rtt.as_secs()
-                        .saturating_mul(4)
-                        .max(SAMPLE_SECONDS as u64)
-                        .saturating_add(1),
-                ),
-            };
+    fn record_event(
+        &mut self, now: Instant, min_pn: Option<u64>, acked_packets: &[Acked],
+        lost_packets: &[Lost],
+    ) -> bool {
+        let advanced = self.advance(now);
+        let Some(min_pn) = min_pn else {
+            return advanced;
+        };
+        let acked = acked_packets
+            .iter()
+            .filter(|p| p.is_retransmissible && p.pkt_num >= min_pn)
+            .count() as u64;
+        let lost = lost_packets
+            .iter()
+            .filter(|p| p.is_retransmissible && p.packet_number >= min_pn)
+            .count() as u64;
+        if acked == 0 && lost == 0 {
+            return advanced;
         }
-        word.bits |= 1 << (pn % u64::BITS as u64);
-    }
-
-    fn neuter(&mut self, pn: u64) {
-        let Some(words) = &mut self.sent else { return };
-        let tag = pn / u64::BITS as u64;
-        let word = &mut words[tag as usize % PACKET_WORDS];
-        let bit = 1 << (pn % u64::BITS as u64);
-        if word.tag == tag {
-            word.bits &= !bit;
-        }
-    }
-
-    fn record(&mut self, now: Instant, pn: u64, acked: bool) {
-        let Some(words) = &mut self.sent else { return };
-        let tag = pn / u64::BITS as u64;
-        let word = &mut words[tag as usize % PACKET_WORDS];
-        let bit = 1 << (pn % u64::BITS as u64);
-        if word.tag != tag || word.bits & bit == 0 {
-            return;
-        }
-        word.bits &= !bit;
-        self.advance(now);
-        let counts = &mut self.buckets[self.second as usize % SAMPLE_SECONDS];
-        if acked {
-            counts.acked += 1;
-        } else {
-            counts.lost += 1;
-        }
+        let counts = &mut self.buckets[Self::bucket_index(self.second)];
+        counts.acked += acked;
+        counts.lost += lost;
+        true
     }
 
     fn pacing_rate(&self, base: u64) -> u64 {
@@ -156,38 +124,57 @@ impl Delivery {
 #[derive(Debug)]
 pub(crate) struct Brutal {
     base_rate_bytes_per_sec: u64,
-    adjusted_rate_bytes_per_sec: Option<u64>,
+    pacing_rate_bytes_per_sec: u64,
     srtt: Duration,
     mss: usize,
+    cwnd: usize,
+    first_pn: Option<u64>,
     delivery: Delivery,
 }
 
 impl Brutal {
-    pub(super) fn new(bps: u64, srtt: Duration, mss: usize) -> Self {
-        Self::from_bytes_per_sec((bps / 8).max(1), srtt, mss)
-    }
-
     pub(super) fn from_bytes_per_sec(
         bytes_per_sec: u64, srtt: Duration, mss: usize,
     ) -> Self {
+        let base_rate_bytes_per_sec =
+            bytes_per_sec.clamp(1, MAX_RATE_BYTES_PER_SEC);
+        let mss = mss.max(1);
         Self {
-            base_rate_bytes_per_sec: bytes_per_sec
-                .clamp(1, MAX_RATE_BYTES_PER_SEC),
-            adjusted_rate_bytes_per_sec: None,
+            base_rate_bytes_per_sec,
+            pacing_rate_bytes_per_sec: base_rate_bytes_per_sec,
             srtt,
-            mss: mss.max(1),
+            mss,
+            cwnd: Self::compute_cwnd(base_rate_bytes_per_sec, srtt, mss),
+            first_pn: None,
             delivery: Delivery::default(),
         }
     }
 
-    pub(super) fn pacing_rate_bytes_per_sec(&self) -> u64 {
-        self.adjusted_rate_bytes_per_sec
-            .unwrap_or(self.base_rate_bytes_per_sec)
+    fn compute_cwnd(
+        rate_bytes_per_sec: u64, srtt: Duration, mss: usize,
+    ) -> usize {
+        let bdp = Bandwidth::from_bytes_per_second(rate_bytes_per_sec)
+            .to_bytes_per_period(srtt.saturating_mul(2));
+        usize::try_from(bdp)
+            .unwrap_or(usize::MAX)
+            .max(10_usize.saturating_mul(mss))
     }
 
-    fn refresh_rate(&mut self) {
-        self.adjusted_rate_bytes_per_sec =
-            Some(self.delivery.pacing_rate(self.base_rate_bytes_per_sec));
+    fn refresh_rate(&mut self) -> bool {
+        let rate = self.delivery.pacing_rate(self.base_rate_bytes_per_sec);
+        if rate == self.pacing_rate_bytes_per_sec {
+            return false;
+        }
+        self.pacing_rate_bytes_per_sec = rate;
+        true
+    }
+
+    fn refresh_cwnd(&mut self) {
+        self.cwnd = Self::compute_cwnd(
+            self.pacing_rate_bytes_per_sec,
+            self.srtt,
+            self.mss,
+        );
     }
 }
 
@@ -198,36 +185,27 @@ impl CongestionControl for Brutal {
     }
 
     fn get_congestion_window(&self) -> usize {
-        let bdp = u128::from(self.pacing_rate_bytes_per_sec())
-            .saturating_mul(self.srtt.as_micros())
-            .saturating_mul(2)
-            / 1_000_000;
-        (bdp.min(usize::MAX as u128) as usize)
-            .max(10_usize.saturating_mul(self.mss))
+        self.cwnd
     }
 
     fn get_congestion_window_in_packets(&self) -> usize {
-        (self.get_congestion_window() / self.mss).max(10)
+        (self.cwnd / self.mss).max(10)
     }
 
     fn can_send(&self, bytes_in_flight: usize) -> bool {
-        bytes_in_flight < self.get_congestion_window()
+        bytes_in_flight < self.cwnd
     }
 
     fn on_packet_sent(
-        &mut self, sent_time: Instant, _: usize, packet_number: u64,
-        bytes: usize, is_retransmissible: bool,
+        &mut self, sent_time: Instant, _: usize, packet_number: u64, _: usize,
+        is_retransmissible: bool,
     ) {
-        if self.delivery.advance(sent_time) {
-            self.refresh_rate();
+        if self.delivery.advance(sent_time) && self.refresh_rate() {
+            self.refresh_cwnd();
         }
-        if is_retransmissible && bytes <= self.mss {
-            self.delivery.sent(packet_number, self.srtt);
+        if is_retransmissible {
+            self.first_pn.get_or_insert(packet_number);
         }
-    }
-
-    fn on_packet_neutered(&mut self, packet_number: u64) {
-        self.delivery.neuter(packet_number);
     }
 
     fn on_congestion_event(
@@ -235,17 +213,20 @@ impl CongestionControl for Brutal {
         acked_packets: &[Acked], lost_packets: &[Lost], _: u64,
         rtt_stats: &RttStats, _: &mut RecoveryStats,
     ) {
-        if !rtt_stats.smoothed_rtt.is_zero() {
+        let srtt_changed = !rtt_stats.smoothed_rtt.is_zero() &&
+            rtt_stats.smoothed_rtt != self.srtt;
+        if srtt_changed {
             self.srtt = rtt_stats.smoothed_rtt;
         }
-        self.delivery.advance(event_time);
-        for acked in acked_packets {
-            self.delivery.record(event_time, acked.pkt_num, true);
+        let rate_changed = self.delivery.record_event(
+            event_time,
+            self.first_pn,
+            acked_packets,
+            lost_packets,
+        ) && self.refresh_rate();
+        if srtt_changed || rate_changed {
+            self.refresh_cwnd();
         }
-        for lost in lost_packets {
-            self.delivery.record(event_time, lost.packet_number, false);
-        }
-        self.refresh_rate();
     }
 
     fn on_retransmission_timeout(&mut self, _: bool) {}
@@ -265,11 +246,15 @@ impl CongestionControl for Brutal {
     }
 
     fn max_bandwidth(&self) -> Bandwidth {
-        Bandwidth::from_bytes_per_second(self.pacing_rate_bytes_per_sec())
+        Bandwidth::from_bytes_per_second(self.pacing_rate_bytes_per_sec)
     }
 
     fn update_mss(&mut self, new_mss: usize) {
-        self.mss = new_mss.max(1);
+        let mss = new_mss.max(1);
+        if mss != self.mss {
+            self.mss = mss;
+            self.refresh_cwnd();
+        }
     }
 }
 
@@ -294,14 +279,27 @@ mod tests {
     fn delivery_requires_fifty_samples_and_expires_after_five_seconds() {
         let now = Instant::now();
         let mut delivery = Delivery::default();
-        delivery.advance(now);
-        for pn in 0..49 {
-            delivery.sent(pn, Duration::from_millis(20));
-            delivery.record(now, pn, pn < 45);
-        }
+        let acked: Vec<Acked> = (0..45)
+            .map(|pkt_num| Acked {
+                pkt_num,
+                time_sent: now,
+                is_retransmissible: true,
+            })
+            .collect();
+        let lost: Vec<Lost> = (45..49)
+            .map(|packet_number| Lost {
+                packet_number,
+                bytes_lost: 1200,
+                is_retransmissible: true,
+            })
+            .collect();
+        delivery.record_event(now, Some(0), &acked, &lost);
         assert_eq!(delivery.pacing_rate(1000), 1000);
-        delivery.sent(49, Duration::from_millis(20));
-        delivery.record(now, 49, false);
+        delivery.record_event(now, Some(0), &[], &[Lost {
+            packet_number: 49,
+            bytes_lost: 1200,
+            is_retransmissible: true,
+        }]);
         assert_eq!(delivery.pacing_rate(1000), 1111);
         delivery.advance(now + Duration::from_secs(5));
         assert_eq!(delivery.pacing_rate(1000), 1000);
@@ -314,12 +312,13 @@ mod tests {
         let mut stats = RecoveryStats::default();
         let mut cc =
             Brutal::from_bytes_per_sec(1000, Duration::from_millis(100), 1200);
-        let acked: Vec<Acked> = (0..50)
+        let acked: Vec<Acked> = (10..60)
             .map(|pn| {
                 cc.on_packet_sent(now, 0, pn, 1200, true);
                 Acked {
                     pkt_num: pn,
                     time_sent: now,
+                    is_retransmissible: true,
                 }
             })
             .collect();
@@ -330,20 +329,29 @@ mod tests {
             now,
             &acked,
             &[],
-            50,
+            60,
             &rtt_stats,
             &mut stats,
         );
-        // Oversized PMTUD probe and non-retransmissible packet are not tracked;
-        // neutered packet is removed from tracking.
-        cc.on_packet_sent(now, 0, 50, 1252, true);
-        cc.on_packet_sent(now, 0, 51, 1200, false);
-        cc.on_packet_sent(now, 0, 52, 1200, true);
-        cc.on_packet_neutered(52);
-        let ignored_lost = [0, 50, 51, 52, 53].map(|pn| Lost {
-            packet_number: pn,
-            bytes_lost: 1200,
-        });
+        // Pre-switch packet numbers and non-retransmissible packets are
+        // excluded from Brutal's loss window.
+        let ignored_lost = [
+            Lost {
+                packet_number: 5,
+                bytes_lost: 1200,
+                is_retransmissible: true,
+            },
+            Lost {
+                packet_number: 60,
+                bytes_lost: 1252,
+                is_retransmissible: false,
+            },
+            Lost {
+                packet_number: 61,
+                bytes_lost: 1200,
+                is_retransmissible: false,
+            },
+        ];
         cc.on_congestion_event(
             false,
             0,
@@ -351,18 +359,19 @@ mod tests {
             now,
             &[],
             &ignored_lost,
-            54,
+            62,
             &rtt_stats,
             &mut stats,
         );
-        assert_eq!(cc.pacing_rate_bytes_per_sec(), 1000);
+        assert_eq!(cc.max_bandwidth().to_bytes_per_second(), 1000);
 
-        let lost: Vec<Lost> = (54..79)
+        let lost: Vec<Lost> = (62..87)
             .map(|pn| {
                 cc.on_packet_sent(now, 0, pn, 1200, true);
                 Lost {
                     packet_number: pn,
                     bytes_lost: 1200,
+                    is_retransmissible: true,
                 }
             })
             .collect();
@@ -373,11 +382,11 @@ mod tests {
             now,
             &[],
             &lost,
-            79,
+            87,
             &rtt_stats,
             &mut stats,
         );
-        assert_eq!(cc.pacing_rate_bytes_per_sec(), 1250);
+        assert_eq!(cc.max_bandwidth().to_bytes_per_second(), 1250);
         assert_eq!(cc.max_bandwidth().to_bits_per_second(), 10_000);
     }
 
@@ -386,14 +395,21 @@ mod tests {
         let now = Instant::now();
         let rtt = Duration::from_millis(400);
         let mut delivery = Delivery::default();
-        delivery.advance(now);
-        let capacity = PACKET_WORDS as u64 * u64::BITS as u64;
-        for pn in 0..capacity + 50 {
-            delivery.sent(pn, rtt);
-        }
-        for pn in 0..50 {
-            delivery.record(now + rtt, pn, pn < 40);
-        }
+        let acked: Vec<Acked> = (0..40)
+            .map(|pkt_num| Acked {
+                pkt_num,
+                time_sent: now,
+                is_retransmissible: true,
+            })
+            .collect();
+        let lost: Vec<Lost> = (40..50)
+            .map(|packet_number| Lost {
+                packet_number,
+                bytes_lost: 1200,
+                is_retransmissible: true,
+            })
+            .collect();
+        delivery.record_event(now + rtt, Some(0), &acked, &lost);
         assert_eq!(delivery.pacing_rate(1000), 1250);
     }
 
@@ -405,7 +421,6 @@ mod tests {
 
         let oversized =
             Brutal::from_bytes_per_sec(u64::MAX, Duration::from_secs(1), 1200);
-        assert_eq!(oversized.pacing_rate_bytes_per_sec(), MAX_RATE_BYTES_PER_SEC);
         assert_eq!(
             oversized.max_bandwidth().to_bytes_per_second(),
             MAX_RATE_BYTES_PER_SEC
@@ -422,13 +437,21 @@ mod tests {
                 Lost {
                     packet_number: pn,
                     bytes_lost: 1200,
+                    is_retransmissible: true,
                 }
             })
             .collect();
         near_max.on_congestion_event(
-            false, 0, 0, now, &[], &lost, 50, &rtt_stats, &mut stats,
+            false,
+            0,
+            0,
+            now,
+            &[],
+            &lost,
+            50,
+            &rtt_stats,
+            &mut stats,
         );
-        assert_eq!(near_max.pacing_rate_bytes_per_sec(), MAX_RATE_BYTES_PER_SEC);
         assert_eq!(
             near_max.max_bandwidth().to_bytes_per_second(),
             MAX_RATE_BYTES_PER_SEC

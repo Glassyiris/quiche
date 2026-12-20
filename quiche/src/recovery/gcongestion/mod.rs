@@ -47,12 +47,14 @@ use crate::recovery::RecoveryStats;
 pub struct Lost {
     pub(super) packet_number: u64,
     pub(super) bytes_lost: usize,
+    pub(super) is_retransmissible: bool,
 }
 
 #[derive(Debug)]
 pub struct Acked {
     pub(super) pkt_num: u64,
     pub(super) time_sent: Instant,
+    pub(super) is_retransmissible: bool,
 }
 
 /// Statically dispatched sender owned by a path's pacer.

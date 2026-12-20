@@ -122,23 +122,8 @@ impl Pacer {
         self.sender = sender;
     }
 
-    pub(super) fn time_sent_set_to_now(&self) -> bool {
-        self.sender.time_sent_set_to_now()
-    }
-
-    pub(super) fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
-        match &self.sender {
-            GccSender::Brutal(brutal) => {
-                let rate = brutal.pacing_rate_bytes_per_sec();
-                Some(match self.max_pacing_rate {
-                    Some(cap) if self.enabled => {
-                        rate.min(cap.to_bytes_per_second())
-                    },
-                    _ => rate,
-                })
-            },
-            GccSender::Bbr2(_) => None,
-        }
+    pub(super) fn is_brutal(&self) -> bool {
+        matches!(self.sender, GccSender::Brutal(_))
     }
 
     pub fn get_next_release_time(&self) -> ReleaseDecision {
@@ -427,6 +412,7 @@ mod tests {
             .map(|packet_number| Lost {
                 packet_number,
                 bytes_lost: PACKET_SIZE,
+                is_retransmissible: true,
             })
             .collect();
         pacer.on_congestion_event(
@@ -478,10 +464,12 @@ mod tests {
             &[Acked {
                 pkt_num: burst,
                 time_sent: now,
+                is_retransmissible: true,
             }],
             &[Lost {
                 packet_number: burst + 1,
                 bytes_lost: 0,
+                is_retransmissible: false,
             }],
             burst + 2,
             &rtt_stats,

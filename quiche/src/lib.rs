@@ -5997,20 +5997,18 @@ impl<F: BufFactory> Connection<F> {
             .checked_mul(8)
             .filter(|&rate| rate != 0)
             .ok_or(Error::InvalidState)?;
-        if !self.recovery_config.pacing {
+        if !self.recovery_config.pacing ||
+            !matches!(
+                self.recovery_config.cc_algorithm,
+                CongestionControlAlgorithm::Bbr2Gcongestion |
+                    CongestionControlAlgorithm::Brutal
+            ) ||
+            !self
+                .paths
+                .iter()
+                .all(|(_, path)| path.recovery.gcongestion_enabled())
+        {
             return Err(Error::InvalidState);
-        }
-        if !matches!(
-            self.recovery_config.cc_algorithm,
-            CongestionControlAlgorithm::Bbr2Gcongestion |
-                CongestionControlAlgorithm::Brutal
-        ) {
-            return Err(Error::InvalidState);
-        }
-        for (_, path) in self.paths.iter() {
-            if !path.recovery.gcongestion_enabled() {
-                return Err(Error::InvalidState);
-            }
         }
         self.recovery_config.cc_algorithm = CongestionControlAlgorithm::Brutal;
         self.recovery_config.brutal_rate_bps = rate_bps;

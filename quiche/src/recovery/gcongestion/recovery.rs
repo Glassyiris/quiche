@@ -245,10 +245,11 @@ impl RecoveryEpoch {
                         SentStatus::Sent {
                             time_sent,
                             in_flight,
+                            has_data,
+                            is_pmtud_probe,
                             sent_bytes,
                             frames,
                             ack_eliciting,
-                            ..
                         } => {
                             if in_flight {
                                 self.pkts_in_flight -= 1;
@@ -257,6 +258,9 @@ impl RecoveryEpoch {
                             newly_acked.push(Acked {
                                 pkt_num: *pkt_num,
                                 time_sent,
+                                is_retransmissible: in_flight &&
+                                    has_data &&
+                                    !is_pmtud_probe,
                             });
 
                             self.acked_frames.extend(frames);
@@ -318,6 +322,7 @@ impl RecoveryEpoch {
                 if loss_by_time || loss_by_pkt {
                     if let SentStatus::Sent {
                         in_flight,
+                        has_data,
                         sent_bytes,
                         frames,
                         is_pmtud_probe,
@@ -342,6 +347,7 @@ impl RecoveryEpoch {
                         newly_lost.push(Lost {
                             packet_number: *pkt_num,
                             bytes_lost: sent_bytes,
+                            is_retransmissible: in_flight && has_data,
                         });
                     }
                 } else {
@@ -539,11 +545,12 @@ impl GRecovery {
                     params,
                 ))
             },
-            CongestionControlAlgorithm::Brutal => GccSender::Brutal(Brutal::new(
-                recovery_config.brutal_rate_bps,
-                recovery_config.initial_rtt,
-                recovery_config.max_send_udp_payload_size,
-            )),
+            CongestionControlAlgorithm::Brutal =>
+                GccSender::Brutal(Brutal::from_bytes_per_sec(
+                    recovery_config.brutal_rate_bps / 8,
+                    recovery_config.initial_rtt,
+                    recovery_config.max_send_udp_payload_size,
+                )),
             _ => return None,
         };
 
@@ -582,17 +589,21 @@ impl GRecovery {
     }
 
     pub(crate) fn enable_brutal(&mut self, bytes_per_sec: u64) {
-        let brutal = Brutal::from_bytes_per_sec(
+        let sender = GccSender::Brutal(Brutal::from_bytes_per_sec(
             bytes_per_sec,
             self.rtt_stats.rtt(),
             self.pacer.mss,
-        );
-        self.pacer.replace_sender(GccSender::Brutal(brutal));
-        self.time_sent_set_to_now = self.pacer.time_sent_set_to_now();
+        ));
+        self.time_sent_set_to_now = sender.time_sent_set_to_now();
+        self.pacer.replace_sender(sender);
     }
 
     pub(crate) fn brutal_rate_bytes_per_sec(&self) -> Option<u64> {
-        self.pacer.brutal_rate_bytes_per_sec()
+        self.pacer.is_brutal().then(|| {
+            self.pacer
+                .pacing_rate(self.bytes_in_flight.get(), &self.rtt_stats)
+                .to_bytes_per_second()
+        })
     }
 
     fn detect_and_remove_lost_packets(
@@ -1325,6 +1336,7 @@ mod tests {
         let ack = Acked {
             pkt_num: 1,
             time_sent: now,
+            is_retransmissible: true,
         };
         r.pacer.on_packet_sent(now, 0, 1, 1200, true, &r.rtt_stats);
         r.pacer.on_congestion_event(
@@ -1370,6 +1382,7 @@ mod tests {
         let lost = [Lost {
             packet_number: 1,
             bytes_lost: 1200,
+            is_retransmissible: true,
         }];
         r.pacer.on_packet_sent(now, 0, 1, 1200, true, &r.rtt_stats);
         r.pacer.on_congestion_event(
@@ -1417,8 +1430,14 @@ mod tests {
         let now = Instant::now();
         // Send packets under BBR to populate burst/lumpy/release state.
         for pn in 0..60 {
-            r.pacer
-                .on_packet_sent(now, pn as usize * 1200, pn, 1200, true, &r.rtt_stats);
+            r.pacer.on_packet_sent(
+                now,
+                pn as usize * 1200,
+                pn,
+                1200,
+                true,
+                &r.rtt_stats,
+            );
         }
         r.rtt_stats.update_rtt(
             Duration::from_millis(50),
@@ -1441,6 +1460,7 @@ mod tests {
             .map(|pn| Lost {
                 packet_number: pn,
                 bytes_lost: 1200,
+                is_retransmissible: true,
             })
             .collect();
         r.pacer.on_congestion_event(
@@ -1466,7 +1486,7 @@ mod tests {
         assert_eq!(r.cwnd(), 12_000);
         r.pmtud_update_max_datagram_size(1472);
         assert_eq!(r.cwnd(), 14_720);
-        let b = Brutal::new(u64::MAX, Duration::MAX, 1200);
+        let b = Brutal::from_bytes_per_sec(u64::MAX, Duration::MAX, 1200);
         assert_eq!(b.get_congestion_window(), usize::MAX);
         assert!(b.can_send(usize::MAX - 1));
         assert!(b.is_cwnd_limited(usize::MAX));
@@ -1516,6 +1536,7 @@ mod tests {
         let acked: [Acked; 9] = std::array::from_fn(|i| Acked {
             pkt_num: i as u64,
             time_sent: sent_at(i as u64),
+            is_retransmissible: true,
         });
         r.pacer.on_congestion_event(
             true,
@@ -1575,6 +1596,7 @@ mod tests {
             &[Lost {
                 packet_number: 9,
                 bytes_lost: MSS,
+                is_retransmissible: true,
             }],
             10,
             &r.rtt_stats,
@@ -1606,6 +1628,7 @@ mod tests {
             &[Acked {
                 pkt_num: 1,
                 time_sent: now,
+                is_retransmissible: true,
             }],
             &[],
             2,

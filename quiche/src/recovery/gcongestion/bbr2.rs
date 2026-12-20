@@ -974,10 +974,12 @@ mod tests {
             &[Acked {
                 pkt_num: 2,
                 time_sent: now,
+                is_retransmissible: true,
             }],
             &[Lost {
                 packet_number: 1,
                 bytes_lost: 1200,
+                is_retransmissible: true,
             }],
             &mut event,
             &params,

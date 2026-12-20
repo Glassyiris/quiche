@@ -515,6 +515,9 @@ fn connection_enable_brutal_switches_from_bbr_and_rejects_invalid_states() {
 
     let mut cubic = Pipe::new("cubic").unwrap();
     cubic.handshake().unwrap();
-    assert_eq!(cubic.client.enable_brutal(1_250_000), Err(Error::InvalidState));
+    assert_eq!(
+        cubic.client.enable_brutal(1_250_000),
+        Err(Error::InvalidState)
+    );
     assert_eq!(cubic.client.brutal_rate_bytes_per_sec(), None);
 }

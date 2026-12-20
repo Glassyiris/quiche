@@ -457,7 +457,8 @@ pub enum CongestionControlAlgorithm {
     /// Loss-compensated paced sender (`brutal` in string form). Scales pacing
     /// up by `1 / max(ack_rate, 0.8)` (up to +25%) over a 5-second window with
     /// a `max(2 * pacing_rate * srtt, 10 * mss)` congestion window. Use only
-    /// with a rate appropriate for the path; see [`Config::set_brutal_rate_bps`].
+    /// with a rate appropriate for the path; see
+    /// [`Config::set_brutal_rate_bps`].
     Brutal          = 6,
 }
 

@@ -935,7 +935,11 @@ mod bandwidth_sampler_tests {
         fn make_acked_packet(&self, pkt_num: u64) -> Acked {
             let time_sent = self.get_packet_time(pkt_num);
 
-            Acked { pkt_num, time_sent }
+            Acked {
+                pkt_num,
+                time_sent,
+                is_retransmissible: true,
+            }
         }
 
         fn make_lost_packet(&self, pkt_num: u64) -> Lost {
@@ -943,6 +947,7 @@ mod bandwidth_sampler_tests {
             Lost {
                 packet_number: pkt_num,
                 bytes_lost: size,
+                is_retransmissible: true,
             }
         }
 
@@ -1605,6 +1610,7 @@ mod bandwidth_sampler_tests {
         let acked = Acked {
             pkt_num: 1,
             time_sent: test_sender.clock,
+            is_retransmissible: true,
         };
         test_sender.advance_time(Duration::from_millis(10));
         let sample = test_sender.sampler.on_congestion_event(
