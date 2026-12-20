@@ -1649,6 +1649,197 @@ mod tests {
         );
     }
 
+    #[test]
+    fn brutal_preserves_late_wakeup_credit_under_loss() {
+        const MSS: usize = 1200;
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(5_000_000);
+        cfg.set_initial_rtt(Duration::from_millis(20));
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_pn = 0u64;
+        let mut in_flight = VecDeque::new();
+
+        for i in 0..50u64 {
+            let sent = now + Duration::from_micros(i * 100);
+            r.pacer.on_packet_sent(
+                sent,
+                i as usize * MSS,
+                next_pn,
+                MSS,
+                true,
+                &r.rtt_stats,
+            );
+            in_flight.push_back((next_pn, sent));
+            next_pn += 1;
+        }
+        now += Duration::from_millis(20);
+        let mut acked = Vec::new();
+        let mut lost = Vec::new();
+        for (pn, sent) in in_flight.drain(..) {
+            if pn % 5 == 0 {
+                lost.push(Lost {
+                    packet_number: pn,
+                    bytes_lost: MSS,
+                    is_retransmissible: true,
+                });
+            } else {
+                acked.push(Acked {
+                    pkt_num: pn,
+                    time_sent: sent,
+                    is_retransmissible: true,
+                });
+            }
+        }
+        r.pacer.on_congestion_event(
+            true,
+            50 * MSS,
+            0,
+            now,
+            &acked,
+            &lost,
+            next_pn,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(781_250));
+
+        // Let the warmup pacer debt clear before measuring the backlogged
+        // second so neither side starts with artificial credit or debt.
+        if let Some(at) = r.get_next_release_time().time(now) {
+            now = at + Duration::from_millis(10);
+        }
+
+        // Verify a single loss event does not wipe late-wakeup credit.
+        r.pacer
+            .on_packet_sent(now, 0, next_pn, MSS, true, &r.rtt_stats);
+        next_pn += 1;
+        r.pacer
+            .on_packet_sent(now, MSS, next_pn, MSS, true, &r.rtt_stats);
+        let probe_pn = next_pn;
+        next_pn += 1;
+        let deadline = r.get_next_release_time().time(now).unwrap();
+        let spacing = r
+            .pacer
+            .pacing_rate(2 * MSS, &r.rtt_stats)
+            .transfer_time(MSS as u64);
+        let late = deadline + Duration::from_micros(700);
+        r.pacer.on_congestion_event(
+            false,
+            2 * MSS,
+            MSS,
+            late,
+            &[],
+            &[Lost {
+                packet_number: probe_pn,
+                bytes_lost: MSS,
+                is_retransmissible: true,
+            }],
+            next_pn,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        assert_eq!(r.get_next_release_time().time(start), Some(deadline));
+        r.pacer
+            .on_packet_sent(late, MSS, next_pn, MSS, true, &r.rtt_stats);
+        next_pn += 1;
+        assert_eq!(
+            r.get_next_release_time().time(start),
+            Some(deadline + spacing)
+        );
+
+        // Start a fresh 1-second backlogged measurement with 1 ms granularity,
+        // late wakeups, and continuous 20% packet loss.
+        now = r.get_next_release_time().time(late).unwrap_or(late) +
+            Duration::from_millis(10);
+        let end = now + Duration::from_secs(1);
+        let mut sent_during_window = 0u64;
+        for _ in 0..2 {
+            r.pacer.on_packet_sent(
+                now,
+                in_flight.len() * MSS,
+                next_pn,
+                MSS,
+                true,
+                &r.rtt_stats,
+            );
+            in_flight.push_back((next_pn, now));
+            next_pn += 1;
+        }
+
+        loop {
+            let release = r.get_next_release_time();
+            if let Some(at) = release.time(now).filter(|_| !release.can_burst()) {
+                now = at +
+                    Duration::from_micros(
+                        1100 + (sent_during_window % 3) * 200,
+                    );
+            }
+            if now >= end {
+                break;
+            }
+
+            acked.clear();
+            lost.clear();
+            let prior = in_flight.len() * MSS;
+            while let Some(&(_, sent)) = in_flight.front() {
+                if now.saturating_duration_since(sent) < Duration::from_millis(20)
+                {
+                    break;
+                }
+                let (pn, sent) = in_flight.pop_front().unwrap();
+                if pn % 5 == 0 {
+                    lost.push(Lost {
+                        packet_number: pn,
+                        bytes_lost: MSS,
+                        is_retransmissible: true,
+                    });
+                } else {
+                    acked.push(Acked {
+                        pkt_num: pn,
+                        time_sent: sent,
+                        is_retransmissible: true,
+                    });
+                }
+            }
+            if !acked.is_empty() || !lost.is_empty() {
+                let bytes_in_flight = in_flight.len() * MSS;
+                r.pacer.on_congestion_event(
+                    false,
+                    prior,
+                    bytes_in_flight,
+                    now,
+                    &acked,
+                    &lost,
+                    in_flight.front().map_or(next_pn, |&(pn, _)| pn),
+                    &r.rtt_stats,
+                    &mut r.recovery_stats,
+                );
+            }
+
+            r.pacer.on_packet_sent(
+                now,
+                in_flight.len() * MSS,
+                next_pn,
+                MSS,
+                true,
+                &r.rtt_stats,
+            );
+            in_flight.push_back((next_pn, now));
+            next_pn += 1;
+            sent_during_window += 1;
+        }
+
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(781_250));
+        let bytes_sent = sent_during_window * MSS as u64;
+        assert!(
+            (740_000..=810_000).contains(&bytes_sent),
+            "expected ~781_250 B/s under 20% loss, sent {bytes_sent} B/s"
+        );
+    }
+
     #[rstest::rstest]
     #[case(800_000, 1200, 1)]
     #[case(5_000_000, 2400, 2)]

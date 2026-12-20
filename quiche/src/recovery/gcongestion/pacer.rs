@@ -270,7 +270,8 @@ impl Pacer {
             return;
         }
 
-        if lost_packets.iter().any(|lost| lost.bytes_lost > 0) {
+        let has_byte_loss = lost_packets.iter().any(|lost| lost.bytes_lost > 0);
+        if has_byte_loss && !self.is_brutal() {
             // Clear any burst tokens when entering recovery.
             self.burst_tokens = 0;
             if !self.granularity.is_zero() {
@@ -278,9 +279,10 @@ impl Pacer {
                 self.lumpy_tokens = 0;
                 self.pacing_limited = false;
             }
-        } else if prior_in_flight > 0 &&
-            bytes_in_flight == 0 &&
-            self.initial_burst_size > 0
+        } else if !has_byte_loss &&
+            self.initial_burst_size > 0 &&
+            prior_in_flight > 0 &&
+            bytes_in_flight == 0
         {
             // When entering quiescence, replenish burst tokens up to one bulk
             // write without exceeding the current CWND in packets.
