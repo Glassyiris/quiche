@@ -252,10 +252,6 @@ impl CongestionControl for Brutal {
 
     fn on_connection_migration(&mut self) {}
 
-    fn is_in_recovery(&self) -> bool {
-        false
-    }
-
     fn is_cwnd_limited(&self, bytes_in_flight: usize) -> bool {
         !self.can_send(bytes_in_flight)
     }
