@@ -1447,11 +1447,9 @@ mod tests {
         );
         assert_eq!(r.brutal_rate_bytes_per_sec(), None);
         r.enable_brutal(2_500_000);
-        // Active getter respects max_pacing_rate (1_000_000 B/s).
         assert_eq!(r.brutal_rate_bytes_per_sec(), Some(1_000_000));
         assert_eq!(r.cwnd(), 250_000); // 2 * 2_500_000 * 50 ms
         assert_eq!(r.delivery_rate().to_bytes_per_second(), 2_500_000);
-        // Pacer burst tokens and prior BBR release deadline are cleared.
         let release = r.get_next_release_time();
         assert!(!release.can_burst());
         assert_eq!(release.time(now), None);
@@ -1475,6 +1473,197 @@ mod tests {
             &mut r.recovery_stats,
         );
         assert_eq!(r.delivery_rate().to_bytes_per_second(), 2_500_000);
+    }
+
+    #[test]
+    fn enable_brutal_resets_time_sent_set_to_now_and_supports_rate_updates() {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        cfg.set_initial_rtt(Duration::from_millis(50));
+        cfg.set_custom_bbr_params(crate::BbrParams {
+            time_sent_set_to_now: Some(false),
+            ..Default::default()
+        });
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        assert!(!r.time_sent_set_to_now);
+
+        r.enable_brutal(2_500_000);
+        assert!(r.time_sent_set_to_now);
+
+        // Verify `on_packet_sent` records `now` rather than a future pacer
+        // release deadline when measuring RTT after switching to Brutal.
+        let now = Instant::now();
+        let hs = HandshakeStatus {
+            has_handshake_keys: true,
+            peer_verified_address: true,
+            completed: true,
+        };
+        let make_sent = |pkt_num: u64| Sent {
+            pkt_num,
+            frames: SmallVec::new(),
+            time_sent: now,
+            time_acked: None,
+            time_lost: None,
+            size: 1200,
+            ack_eliciting: true,
+            in_flight: true,
+            delivered: 0,
+            delivered_time: now,
+            first_sent_time: now,
+            is_app_limited: false,
+            tx_in_flight: 0,
+            lost: 0,
+            has_data: true,
+            is_pmtud_probe: false,
+        };
+        r.on_packet_sent(make_sent(0), packet::Epoch::Application, hs, now, "t");
+        r.on_packet_sent(make_sent(1), packet::Epoch::Application, hs, now, "t");
+        assert!(r.get_next_release_time().time(now).is_some());
+        r.on_packet_sent(make_sent(2), packet::Epoch::Application, hs, now, "t");
+        let mut acked = RangeSet::default();
+        acked.insert(0..3);
+        r.on_ack_received(
+            &acked,
+            0,
+            packet::Epoch::Application,
+            hs,
+            now + Duration::from_millis(40),
+            None,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(r.rtt(), Duration::from_millis(40));
+
+        // Repeated Brutal -> Brutal update replaces the rate, clears pending
+        // deadlines, and isolates pre-update in-flight packets.
+        for pn in 3..63 {
+            r.pacer.on_packet_sent(now, 0, pn, 1200, true, &r.rtt_stats);
+        }
+        r.enable_brutal(4_000_000);
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(4_000_000));
+        assert_eq!(r.cwnd(), 320_000); // 2 * 4_000_000 * 40 ms
+        assert_eq!(r.get_next_release_time().time(now), None);
+
+        let pre_update_lost: Vec<Lost> = (3..63)
+            .map(|packet_number| Lost {
+                packet_number,
+                bytes_lost: 1200,
+                is_retransmissible: true,
+            })
+            .collect();
+        r.pacer.on_congestion_event(
+            false,
+            60 * 1200,
+            0,
+            now,
+            &[],
+            &pre_update_lost,
+            63,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(4_000_000));
+
+        let post_acked: Vec<Acked> = (63..103)
+            .map(|pkt_num| {
+                r.pacer
+                    .on_packet_sent(now, 0, pkt_num, 1200, true, &r.rtt_stats);
+                Acked {
+                    pkt_num,
+                    time_sent: now,
+                    is_retransmissible: true,
+                }
+            })
+            .collect();
+        let post_lost: Vec<Lost> = (103..113)
+            .map(|packet_number| {
+                r.pacer.on_packet_sent(
+                    now,
+                    0,
+                    packet_number,
+                    1200,
+                    true,
+                    &r.rtt_stats,
+                );
+                Lost {
+                    packet_number,
+                    bytes_lost: 1200,
+                    is_retransmissible: true,
+                }
+            })
+            .collect();
+        r.pacer.on_congestion_event(
+            false,
+            50 * 1200,
+            0,
+            now,
+            &post_acked,
+            &post_lost,
+            113,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        assert_eq!(r.brutal_rate_bytes_per_sec(), Some(5_000_000));
+    }
+
+    #[test]
+    fn brutal_early_flight_drain_preserves_pacing_deadline() {
+        let mut cfg = brutal_config();
+        cfg.set_brutal_rate_bps(5_000_000);
+        cfg.set_initial_rtt(Duration::from_micros(500));
+        cfg.set_pacing_granularity(Duration::from_millis(1));
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+
+        r.pacer.on_packet_sent(now, 0, 0, 1200, true, &r.rtt_stats);
+        r.pacer
+            .on_packet_sent(now, 1200, 1, 1200, true, &r.rtt_stats);
+        let deadline = r.get_next_release_time().time(now).unwrap();
+        assert!(!r.get_next_release_time().can_burst());
+
+        // Flight drains before the pacing deadline on a low-RTT link; Brutal
+        // has no unpaced burst allowance and must keep its pacing deadline.
+        r.pacer.on_congestion_event(
+            true,
+            2400,
+            0,
+            now + Duration::from_micros(500),
+            &[
+                Acked {
+                    pkt_num: 0,
+                    time_sent: now,
+                    is_retransmissible: true,
+                },
+                Acked {
+                    pkt_num: 1,
+                    time_sent: now,
+                    is_retransmissible: true,
+                },
+            ],
+            &[],
+            2,
+            &r.rtt_stats,
+            &mut r.recovery_stats,
+        );
+        let after = r.get_next_release_time();
+        assert!(!after.can_burst());
+        assert_eq!(after.time(now), Some(deadline));
+    }
+
+    #[cfg(feature = "qlog")]
+    #[test]
+    fn enable_brutal_updates_qlog_cc_state() {
+        let mut cfg = Config::new(crate::PROTOCOL_VERSION).unwrap();
+        cfg.set_cc_algorithm_name("bbr2").unwrap();
+        let mut r = GRecovery::new(&RecoveryConfig::from_config(&cfg)).unwrap();
+        let now = Instant::now();
+        assert_ne!(r.state_str(now), "brutal");
+        assert!(r.get_updated_qlog_cc_state(now).is_some());
+
+        r.enable_brutal(2_500_000);
+        assert_eq!(r.state_str(now), "brutal");
+        assert_eq!(r.get_updated_qlog_cc_state(now), Some("brutal"));
+        assert_eq!(r.get_updated_qlog_cc_state(now), None);
     }
 
     #[test]

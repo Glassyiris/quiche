@@ -481,9 +481,14 @@ fn zerortt_committed_prefix() {
 
 #[test]
 fn connection_enable_brutal_switches_from_bbr_and_rejects_invalid_states() {
-    let mut bbr = Pipe::new("bbr2").unwrap();
-    bbr.handshake().unwrap();
-    bbr.advance().unwrap();
+    let mut cfg = Pipe::default_config("bbr2").unwrap();
+    cfg.set_active_connection_id_limit(2);
+    cfg.set_initial_rtt(Duration::from_millis(50));
+    cfg.set_initial_max_data(10_000_000);
+    cfg.set_initial_max_stream_data_bidi_local(10_000_000);
+    cfg.set_initial_max_stream_data_bidi_remote(10_000_000);
+    let mut bbr = pipe_with_exchanged_cids(&mut cfg, 16, 16, 1);
+
     assert_eq!(bbr.client.brutal_rate_bytes_per_sec(), None);
     assert_eq!(bbr.client.enable_brutal(0), Err(Error::InvalidState));
     assert_eq!(
@@ -492,16 +497,124 @@ fn connection_enable_brutal_switches_from_bbr_and_rejects_invalid_states() {
     );
     assert_eq!(bbr.client.brutal_rate_bytes_per_sec(), None);
 
+    // Switch to Brutal while a BBR2 data packet is genuinely in flight.
+    let now = Instant::now();
+    let mut buf = [0; 1500];
+    bbr.client.stream_send(0, b"in-flight-bbr", false).unwrap();
+    let (inflight_len, _) =
+        send(&mut bbr.client, &mut buf, now, SendMode::Normal).unwrap();
+    assert!(
+        bbr.client
+            .paths
+            .get_active()
+            .unwrap()
+            .recovery
+            .bytes_in_flight() >
+            0
+    );
+
     bbr.client.enable_brutal(1_250_000).unwrap();
     assert_eq!(bbr.client.brutal_rate_bytes_per_sec(), Some(1_250_000));
     let stats = bbr.client.path_stats().next().unwrap();
     assert_eq!(stats.delivery_rate, 1_250_000);
-    // Stream traffic continues cleanly after switching CC.
+    assert!(
+        bbr.client
+            .paths
+            .get_active()
+            .unwrap()
+            .recovery
+            .bytes_in_flight() >
+            0
+    );
+
+    bbr.server_recv(&mut buf[..inflight_len]).unwrap();
+    let mut rx = [0; 64];
+    assert_eq!(bbr.server.stream_recv(0, &mut rx), Ok((13, false)));
+    assert_eq!(&rx[..13], b"in-flight-bbr");
+
     bbr.client.stream_send(0, b"after-brutal", true).unwrap();
     bbr.advance().unwrap();
-    let mut buf = [0; 64];
-    assert_eq!(bbr.server.stream_recv(0, &mut buf), Ok((12, true)));
-    assert_eq!(&buf[..12], b"after-brutal");
+    assert_eq!(bbr.server.stream_recv(0, &mut rx), Ok((12, true)));
+    assert_eq!(&rx[..12], b"after-brutal");
+
+    // Drive post-switch 20% packet loss over the wire to trigger +25% Brutal
+    // loss compensation and 2*BDP cwnd growth, then decay after 5 seconds.
+    let mut now = Instant::now() + Duration::from_secs(1);
+    let rtt = Duration::from_millis(50);
+    let payload = [b'x'; 1000];
+    let mut delivered = 0usize;
+    let mut dropped = 0usize;
+    for i in 0..65usize {
+        bbr.client.stream_send(4, &payload, false).unwrap();
+        let (n, _) =
+            send(&mut bbr.client, &mut buf, now, SendMode::Normal).unwrap();
+        // Drop 20% of the first 60 packets, then deliver 5 trailing packets so
+        // packet-threshold ACK loss declares every dropped packet lost.
+        if i < 60 && i % 5 == 0 {
+            dropped += 1;
+        } else {
+            delivered += 1;
+            bbr.server
+                .recv_at(
+                    &mut buf[..n],
+                    RecvInfo {
+                        from: Pipe::client_addr(),
+                        to: Pipe::server_addr(),
+                    },
+                    now + rtt / 2,
+                )
+                .unwrap();
+        }
+        if i % 4 == 3 || i == 64 {
+            while let Ok((ack_len, _)) =
+                send(&mut bbr.server, &mut buf, now + rtt / 2, SendMode::Normal)
+            {
+                bbr.client
+                    .recv_at(
+                        &mut buf[..ack_len],
+                        RecvInfo {
+                            from: Pipe::server_addr(),
+                            to: Pipe::client_addr(),
+                        },
+                        now + rtt,
+                    )
+                    .unwrap();
+            }
+        }
+        now += Duration::from_millis(2);
+    }
+    assert_eq!(dropped, 12);
+    assert_eq!(delivered, 53);
+
+    let boosted = bbr.client.brutal_rate_bytes_per_sec().unwrap();
+    assert!(
+        boosted > 1_250_000 && boosted <= 1_562_500,
+        "expected Brutal loss compensation in (1_250_000, 1_562_500], got {boosted}"
+    );
+    let boosted_stats = bbr.client.path_stats().find(|p| p.active).unwrap();
+    assert_eq!(boosted_stats.delivery_rate, boosted);
+    assert_eq!(boosted_stats.max_bandwidth, Some(boosted));
+    let expected_boosted_cwnd =
+        (u128::from(boosted) * boosted_stats.rtt.as_nanos() * 2 / 1_000_000_000)
+            as usize;
+    assert_eq!(boosted_stats.cwnd, expected_boosted_cwnd);
+
+    // After 5 seconds without fresh losses, sending decays back to base rate.
+    let after_window = now + Duration::from_secs(6);
+    bbr.client.stream_send(4, b"decay", true).unwrap();
+    send(&mut bbr.client, &mut buf, after_window, SendMode::Normal).unwrap();
+    assert_eq!(bbr.client.brutal_rate_bytes_per_sec(), Some(1_250_000));
+    let decayed_stats = bbr.client.path_stats().find(|p| p.active).unwrap();
+    assert_eq!(decayed_stats.delivery_rate, 1_250_000);
+    assert!(decayed_stats.cwnd < boosted_stats.cwnd);
+
+    // A migrated path created after enable_brutal inherits recovery_config.
+    let alternate: SocketAddr = "127.0.0.1:5678".parse().unwrap();
+    bbr.client.migrate_source(alternate).unwrap();
+    assert_eq!(bbr.client.brutal_rate_bytes_per_sec(), Some(1_250_000));
+    let migrated_stats = bbr.client.path_stats().find(|p| p.active).unwrap();
+    assert_eq!(migrated_stats.local_addr, alternate);
+    assert_eq!(migrated_stats.delivery_rate, 1_250_000);
 
     let mut no_pacing_cfg = Pipe::default_config("bbr2").unwrap();
     no_pacing_cfg.enable_pacing(false);
