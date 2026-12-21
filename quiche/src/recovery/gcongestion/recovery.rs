@@ -1148,6 +1148,12 @@ impl RecoveryOps for GRecovery {
         self.epochs[epoch].sent_packets.len()
     }
 
+    fn drain_acked_and_lost_packets(&mut self) {
+        for epoch in &mut self.epochs {
+            epoch.drain_acked_and_lost_packets();
+        }
+    }
+
     #[cfg(test)]
     fn in_flight_count(&self, epoch: packet::Epoch) -> usize {
         self.epochs[epoch].pkts_in_flight

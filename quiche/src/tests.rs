@@ -9203,10 +9203,14 @@ fn pto_probe_not_stranded_by_earlier_epoch_data(
     // the earlier Handshake data.
     let (ty, ..) = pipe
         .client
-        .send_single(&mut buf, active_pid, false, PacketSend {
-            now: Instant::now(),
-            mode: SendMode::Normal,
-        })
+        .send_single(
+            &mut buf,
+            active_pid,
+            false,
+            Instant::now(),
+            SendMode::Normal,
+            SentPacketBudget::Available,
+        )
         .unwrap();
     assert_eq!(ty, Type::Short);
     assert_eq!(
@@ -9608,10 +9612,14 @@ fn handshake_packet_type_corruption(
     let active_pid = pipe.client.paths.get_active_path_id().expect("no active");
     let (ty, len, _) = pipe
         .client
-        .send_single(&mut buf, active_pid, false, PacketSend {
-            now: Instant::now(),
-            mode: SendMode::Normal,
-        })
+        .send_single(
+            &mut buf,
+            active_pid,
+            false,
+            Instant::now(),
+            SendMode::Normal,
+            SentPacketBudget::Available,
+        )
         .unwrap();
     assert_eq!(ty, Type::Initial);
 
@@ -9620,10 +9628,14 @@ fn handshake_packet_type_corruption(
     // Client sends Handshake packet.
     let (ty, len, _) = pipe
         .client
-        .send_single(&mut buf, active_pid, false, PacketSend {
-            now: Instant::now(),
-            mode: SendMode::Normal,
-        })
+        .send_single(
+            &mut buf,
+            active_pid,
+            false,
+            Instant::now(),
+            SendMode::Normal,
+            SentPacketBudget::Available,
+        )
         .unwrap();
     assert_eq!(ty, Type::Handshake);
 

@@ -308,6 +308,10 @@ pub trait RecoveryOps {
 
     fn sent_packets_len(&self, epoch: packet::Epoch) -> usize;
 
+    /// Reclaim completed queue prefixes, even recent losses normally kept
+    /// for spurious loss detection.
+    fn drain_acked_and_lost_packets(&mut self);
+
     fn bytes_in_flight(&self) -> usize;
 
     fn bytes_in_flight_duration(&self) -> Duration;

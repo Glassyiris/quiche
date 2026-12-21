@@ -246,10 +246,14 @@ void quiche_config_set_initial_congestion_window_packets(quiche_config *config, 
 void quiche_config_set_unchecked_congestion_window(quiche_config *config, size_t window);
 
 // Sets the number of sent packets that can be tracked for loss detection
-// before the connection is closed with a PROTOCOL_VIOLATION error. The limit
-// should be larger than the expected maximum congestion window, in packets.
-// The value 0 disables this limit, so the memory used to track sent packets is
-// no longer bounded. The default is 22000.
+// before the connection is closed.
+//
+// Application data pauses near the limit to leave room for control packets.
+// The limit counts packets across all paths and packet number spaces, including
+// ACK-only packets. Exceeding it closes the connection with a PROTOCOL_VIOLATION
+// transport error.
+//
+// The value 0 disables this limit. The default is 22000.
 void quiche_config_set_max_outstanding_sent_packets(quiche_config *config, size_t max_packets);
 
 enum quiche_cc_algorithm {

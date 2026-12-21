@@ -508,6 +508,9 @@ const DEFAULT_INITIAL_CONGESTION_WINDOW_PACKETS: usize = 10;
 pub const DEFAULT_MAX_OUTSTANDING_SENT_PACKETS: NonZeroUsize =
     NonZeroUsize::new(22_000).unwrap();
 
+// Cap the control reserve so the default limit still fits BBR's 20k window.
+const MAX_SENT_PACKET_CONTROL_HEADROOM: usize = 1024;
+
 // The maximum data offset that can be stored in a crypto stream.
 const MAX_CRYPTO_STREAM_OFFSET: u64 = 1 << 16;
 
@@ -556,10 +559,18 @@ pub enum SendMode {
     ControlOnly,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SentPacketBudget {
+    Available,
+    ElicitAck,
+    Backpressure,
+}
+
 #[derive(Clone, Copy)]
 struct PacketSend {
     now: Instant,
-    mode: SendMode,
+    allow_data: bool,
+    elicit_ack_for_budget: bool,
 }
 
 type StreamRanges = SmallVec<[(u64, Range<u64>); 2]>;
@@ -967,12 +978,10 @@ impl Config {
     /// Sets the number of sent packets that can be tracked for loss detection
     /// before the connection is closed.
     ///
-    /// This limits the memory used to track sent packets. Packets that only
-    /// carry ACK frames are counted too. The limit should be larger than the
-    /// expected maximum congestion window, in packets, otherwise connections
-    /// that make progress can be closed.
-    ///
-    /// The connection is closed with a `PROTOCOL_VIOLATION` transport error.
+    /// Application data pauses near the limit to leave room for control
+    /// packets. The limit counts packets across all paths and packet number
+    /// spaces, including ACK-only packets. Exceeding it closes the connection
+    /// with a `PROTOCOL_VIOLATION` transport error.
     ///
     /// `None` disables this limit. The default value is `22,000`.
     pub fn set_max_outstanding_sent_packets(
@@ -4219,10 +4228,9 @@ impl<F: BufFactory> Connection<F> {
             _ => self.get_send_path_id(from, to)?,
         };
 
-        let send_path = self.paths.get_mut(send_pid)?;
-
         // Increase the maximum datagram size for a PMTUD probe.
-        if let Some(pmtud) = send_path.pmtud.as_mut() {
+        let mut initial_budget = None;
+        if let Some(pmtud) = self.paths.get(send_pid)?.pmtud.as_ref() {
             if mode == SendMode::Normal && pmtud.should_probe() {
                 let size = if self.handshake_confirmed || self.handshake_completed
                 {
@@ -4231,15 +4239,19 @@ impl<F: BufFactory> Connection<F> {
                     pmtud.get_current_mtu()
                 };
 
-                send_path.recovery.pmtud_update_max_datagram_size(size);
-
-                left =
-                    cmp::min(out.len(), send_path.recovery.max_datagram_size());
+                let budget = self.sent_packet_budget(send_pid);
+                initial_budget = Some(budget);
+                if budget != SentPacketBudget::Backpressure {
+                    let recovery = &mut self.paths.get_mut(send_pid)?.recovery;
+                    recovery.pmtud_update_max_datagram_size(size);
+                    left = cmp::min(out.len(), recovery.max_datagram_size());
+                }
             }
         }
 
         // Limit data sent by the server based on the amount of data received
         // from the client before its address is validated.
+        let send_path = self.paths.get(send_pid)?;
         if !send_path.verified_peer_address && self.is_server {
             left = cmp::min(left, send_path.max_send_bytes);
         }
@@ -4247,15 +4259,24 @@ impl<F: BufFactory> Connection<F> {
         // Sending can consume the last probe or enter draining.
         let mut urgent_send = mode == SendMode::ControlOnly ||
             self.local_error.is_some() ||
-            self.has_keyed_loss_probes(self.paths.get(send_pid)?);
+            self.has_keyed_loss_probes(send_path);
         let mut datagram_streams = StreamRanges::new();
+        let mut data_budget_exhausted = false;
+
         // Generate coalesced packets.
         while left > 0 {
+            let budget = initial_budget
+                .take()
+                .unwrap_or_else(|| self.sent_packet_budget(send_pid));
+            data_budget_exhausted = mode == SendMode::Normal &&
+                budget == SentPacketBudget::Backpressure;
             let (ty, written, ranges) = match self.send_single(
                 &mut out[done..done + left],
                 send_pid,
                 has_initial,
-                PacketSend { now, mode },
+                now,
+                mode,
+                budget,
             ) {
                 Ok(v) => v,
 
@@ -4296,7 +4317,15 @@ impl<F: BufFactory> Connection<F> {
 
         if done == 0 {
             if mode == SendMode::Normal {
-                self.last_tx_data = self.tx_data;
+                // Data waiting for recovery space isn't application-limited.
+                let pending_data = self.streams.has_flushable() ||
+                    self.dgram_send_queue.has_pending();
+                if pending_data && data_budget_exhausted {
+                    let path = self.paths.get_mut(send_pid)?;
+                    path.recovery.update_app_limited(false);
+                } else {
+                    self.last_tx_data = self.tx_data;
+                }
             }
 
             return Err(Error::Done);
@@ -4333,7 +4362,7 @@ impl<F: BufFactory> Connection<F> {
 
     fn send_single(
         &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
-        send: PacketSend,
+        now: Instant, mode: SendMode, budget: SentPacketBudget,
     ) -> Result<(Type, usize, StreamRanges)> {
         if out.is_empty() {
             return Err(Error::BufferTooShort);
@@ -4342,6 +4371,13 @@ impl<F: BufFactory> Connection<F> {
         if self.is_draining() {
             return Err(Error::Done);
         }
+
+        let send = PacketSend {
+            now,
+            allow_data: mode == SendMode::Normal &&
+                budget != SentPacketBudget::Backpressure,
+            elicit_ack_for_budget: budget == SentPacketBudget::ElicitAck,
+        };
 
         if self.local_error.is_none() {
             for &epoch in packet::Epoch::epochs(
@@ -4360,7 +4396,6 @@ impl<F: BufFactory> Connection<F> {
                     has_initial,
                     send,
                     Type::from_epoch(epoch),
-                    true,
                 ) {
                     Err(Error::Done) => (),
 
@@ -4369,35 +4404,19 @@ impl<F: BufFactory> Connection<F> {
             }
         }
 
-        let pkt_type = self.write_pkt_type(send_pid, send.mode)?;
-        let epoch = pkt_type.to_epoch()?;
-        let send_path = self.paths.get(send_pid)?;
-
-        // A closing connection sends a single packet with a CONNECTION_CLOSE
-        // frame before draining, which must not be delayed when the congestion
-        // window is full of unacknowledged packets.
-        let sends_close = self.local_error.is_some() &&
-            (send_path.active() || self.paths.len() == 1);
-
-        let bypass_cwnd =
-            send_path.recovery.loss_probes(epoch) > 0 || sends_close;
-
-        self.send_single_for_type(
-            out,
-            send_pid,
-            has_initial,
-            send,
-            pkt_type,
-            bypass_cwnd,
-        )
+        let pkt_type = self.write_pkt_type(send_pid, mode, send.allow_data)?;
+        self.send_single_for_type(out, send_pid, has_initial, send, pkt_type)
     }
 
     fn send_single_for_type(
         &mut self, out: &mut [u8], send_pid: usize, has_initial: bool,
-        send: PacketSend, pkt_type: Type, bypass_cwnd: bool,
+        send: PacketSend, pkt_type: Type,
     ) -> Result<(Type, usize, StreamRanges)> {
-        let PacketSend { now, mode } = send;
-        let allow_data = mode == SendMode::Normal;
+        let PacketSend {
+            now,
+            allow_data,
+            elicit_ack_for_budget,
+        } = send;
         let is_closing = self.local_error.is_some();
 
         let out_len = out.len();
@@ -4812,15 +4831,16 @@ impl<F: BufFactory> Connection<F> {
 
         let payload_offset = b.off();
 
-        // `usize::MAX` bypasses cwnd when authorized by packet selection;
-        // `left` still bounds the packet. Keep this local so other cwnd users
-        // see the actual window.
-        let send_limit_from_cwnd = if bypass_cwnd {
-            usize::MAX
-        } else {
-            path.recovery.cwnd_available()
-        }
-        .saturating_sub(overhead);
+        // PTO probes and CONNECTION_CLOSE must not wait for cwnd space.
+        // Keep the bypass local so other cwnd users see the actual window.
+        let sends_close = is_closing && (path.active() || n_paths == 1);
+        let send_limit_from_cwnd =
+            if path.recovery.loss_probes(epoch) > 0 || sends_close {
+                usize::MAX
+            } else {
+                path.recovery.cwnd_available()
+            }
+            .saturating_sub(overhead);
 
         let left_before_packing_ack_frame = left;
 
@@ -4861,17 +4881,17 @@ impl<F: BufFactory> Connection<F> {
                 ecn_counts: None, // sending ECN is not supported at this time
             };
 
-            // When a PING frame needs to be sent, avoid sending the ACK if
-            // there is not enough cwnd available for both (note that PING
-            // frames are always 1 byte, so we just need to check that the
-            // ACK's length is lower than cwnd).
-            if pkt_space.ack_elicited || frame.wire_len() < send_limit_from_cwnd {
-                // ACK-only packets are not congestion controlled so ACKs must
-                // be bundled considering the buffer capacity only, and not the
-                // available cwnd.
-                if push_frame_to_pkt!(b, frames, frame, left) {
-                    pkt_space.ack_elicited = false;
-                }
+            // At the budget boundary even a pending ACK must leave room for
+            // a one-byte PING in both the packet and the congestion window.
+            // Otherwise ACK-only packets are not congestion controlled.
+            let send_ack = if elicit_ack_for_budget && !is_closing {
+                frame.wire_len() < cmp::min(left, send_limit_from_cwnd)
+            } else {
+                pkt_space.ack_elicited || frame.wire_len() < send_limit_from_cwnd
+            };
+
+            if send_ack && push_frame_to_pkt!(b, frames, frame, left) {
+                pkt_space.ack_elicited = false;
             }
         }
 
@@ -5647,8 +5667,11 @@ impl<F: BufFactory> Connection<F> {
         // - if PTO probe needed; OR
         // - if we've sent too many non ack-eliciting packets without having
         // sent an ACK eliciting one; OR
+        // - this packet would fill the data budget with no recovery timer; OR
         // - the application requested an ack-eliciting frame be sent.
-        if (ack_elicit_required || (allow_data && path.needs_ack_eliciting)) &&
+        if (ack_elicit_required ||
+            (elicit_ack_for_budget && !frames.is_empty()) ||
+            (allow_data && path.needs_ack_eliciting)) &&
             !ack_eliciting &&
             left >= 1 &&
             !is_closing
@@ -5796,6 +5819,7 @@ impl<F: BufFactory> Connection<F> {
         };
 
         let wire_ack_eliciting = frames.iter().any(frame::Frame::ack_eliciting);
+        debug_assert!(!elicit_ack_for_budget || is_closing || wire_ack_eliciting);
         let sent_pkt = recovery::Sent {
             pkt_num: pn,
             frames,
@@ -5905,6 +5929,71 @@ impl<F: BufFactory> Connection<F> {
         Ok((pkt_type, written, stream_ranges))
     }
 
+    fn tracked_sent_packets(&self) -> usize {
+        self.paths
+            .iter()
+            .flat_map(|(_, p)| {
+                packet::Epoch::epochs(
+                    packet::Epoch::Initial..=packet::Epoch::Application,
+                )
+                .iter()
+                .map(|&e| p.recovery.sent_packets_len(e))
+            })
+            .sum()
+    }
+
+    fn reclaim_acked_and_lost_sent_packets(&mut self) -> usize {
+        for (_, path) in self.paths.iter_mut() {
+            path.recovery.drain_acked_and_lost_packets();
+        }
+        self.tracked_sent_packets()
+    }
+
+    fn sent_packet_budget(&mut self, send_pid: usize) -> SentPacketBudget {
+        let Some(limit) = self.max_outstanding_sent_packets else {
+            return SentPacketBudget::Available;
+        };
+
+        let limit = limit.get();
+        let headroom = if limit <= 1 {
+            0
+        } else {
+            (limit / 16).clamp(1, MAX_SENT_PACKET_CONTROL_HEADROOM)
+        };
+
+        let data_budget = limit - headroom;
+        let mut tracked = self.tracked_sent_packets();
+        if tracked + 1 < data_budget {
+            return SentPacketBudget::Available;
+        }
+
+        // Normally retain recent losses for spurious loss detection. Near
+        // the limit we can't rely on another ACK or timeout to drain them.
+        tracked = self.reclaim_acked_and_lost_sent_packets();
+        if tracked + 1 < data_budget {
+            return SentPacketBudget::Available;
+        }
+
+        // ACK-only packets don't arm PTO. Elicit an ACK in the last data
+        // slot, or use one reserved slot if an earlier flight just cleared.
+        // Only rely on recovery on the sending path: a failed path can
+        // retain bytes in flight and a timer without ever sending again.
+        if tracked < limit &&
+            self.paths.get(send_pid).is_ok_and(|path| {
+                path.recovery.bytes_in_flight() == 0 &&
+                    path.recovery.loss_detection_timer().is_none()
+            })
+        {
+            return SentPacketBudget::ElicitAck;
+        }
+
+        if tracked < data_budget {
+            SentPacketBudget::Available
+        } else {
+            SentPacketBudget::Backpressure
+        }
+    }
+
     fn on_packet_sent(
         &mut self, send_pid: usize, sent_pkt: recovery::Sent,
         epoch: packet::Epoch, handshake_status: recovery::HandshakeStatus,
@@ -5931,27 +6020,16 @@ impl<F: BufFactory> Connection<F> {
         );
 
         // Bound recovery metadata when sent packet records accumulate.
-        if self.local_error.is_none() {
-            if let Some(max_outstanding_sent_packets) =
-                self.max_outstanding_sent_packets
+        if let Some(limit) = self.max_outstanding_sent_packets {
+            if self.local_error.is_none() &&
+                self.tracked_sent_packets() > limit.get()
             {
-                let tracked_sent_packets: usize = self
-                    .paths
-                    .iter()
-                    .flat_map(|(_, p)| {
-                        packet::Epoch::epochs(
-                            packet::Epoch::Initial..=packet::Epoch::Application,
-                        )
-                        .iter()
-                        .map(|&e| p.recovery.sent_packets_len(e))
-                    })
-                    .sum();
-
-                if tracked_sent_packets > max_outstanding_sent_packets.get() {
+                let tracked = self.reclaim_acked_and_lost_sent_packets();
+                if tracked > limit.get() {
                     trace!(
                         "{} too many outstanding sent packets: {}",
                         self.trace_id,
-                        tracked_sent_packets
+                        tracked
                     );
 
                     self.close(
@@ -5995,9 +6073,9 @@ impl<F: BufFactory> Connection<F> {
     /// returns [`Error::InvalidState`] without modifying state. Preserves
     /// in-flight packet tracking and measured RTT on existing paths. Calling
     /// this again on Brutal updates the rate and resets the 5-second
-    /// loss-compensation window and pending pacing deadline. High-BDP 2xBDP
-    /// windows may also require raising
-    /// [`Config::set_max_outstanding_sent_packets()`].
+    /// loss-compensation window and pending pacing deadline. To fill a large
+    /// 2×BDP window without pausing data, you may need to raise the packet
+    /// limit via [`Config::set_max_outstanding_sent_packets()`].
     pub fn enable_brutal(&mut self, bytes_per_sec: u64) -> Result<()> {
         let rate_bps = bytes_per_sec
             .checked_mul(8)
@@ -8746,7 +8824,9 @@ impl<F: BufFactory> Connection<F> {
     }
 
     /// Selects the packet type for the next outgoing packet.
-    fn write_pkt_type(&self, send_pid: usize, mode: SendMode) -> Result<Type> {
+    fn write_pkt_type(
+        &self, send_pid: usize, mode: SendMode, allow_data: bool,
+    ) -> Result<Type> {
         // On error send packet in the latest epoch available, but only send
         // 1-RTT ones when the handshake is completed.
         if self
@@ -8819,16 +8899,13 @@ impl<F: BufFactory> Connection<F> {
                     return Ok(Type::from_epoch(epoch));
                 }
             }
-            if mode == SendMode::ControlOnly &&
-                send_path.recovery.should_elicit_ack(epoch)
-            {
+            if !allow_data && send_path.recovery.should_elicit_ack(epoch) {
                 return Ok(Type::from_epoch(epoch));
             }
         }
 
         // If there are flushable, almost full or blocked streams, use the
         // Application epoch.
-        let allow_data = mode == SendMode::Normal;
         if (self.is_established() || self.is_in_early_data()) &&
             (self.should_send_handshake_done() ||
                 self.flow_control.should_update_max_data() ||

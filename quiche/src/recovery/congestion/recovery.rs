@@ -214,7 +214,7 @@ impl RecoveryEpoch {
             }
         }
 
-        self.drain_acked_and_lost_packets(now - rtt_stats.rtt());
+        self.drain_acked_and_lost_packets(Some(now - rtt_stats.rtt()));
 
         Ok(AckedDetectionResult {
             acked_bytes,
@@ -312,7 +312,7 @@ impl RecoveryEpoch {
         }
     }
 
-    fn drain_acked_and_lost_packets(&mut self, loss_thresh: Instant) {
+    fn drain_acked_and_lost_packets(&mut self, loss_thresh: Option<Instant>) {
         // In order to avoid removing elements from the middle of the list
         // (which would require copying other elements to compact the list),
         // we only remove a contiguous range of elements from the start of the
@@ -322,8 +322,9 @@ impl RecoveryEpoch {
         // be removed at this point, but their removal is delayed for a later
         // time, once the gaps have been filled.
         while let Some(pkt) = self.sent_packets.front() {
-            if let Some(time_lost) = pkt.time_lost {
-                if time_lost > loss_thresh {
+            if let (Some(time_lost), Some(thresh)) = (pkt.time_lost, loss_thresh)
+            {
+                if time_lost > thresh {
                     break;
                 }
             }
@@ -602,7 +603,7 @@ impl LegacyRecovery {
             .saturating_subtract(loss.pmtud_lost_bytes, now);
 
         self.epochs[epoch]
-            .drain_acked_and_lost_packets(now - self.rtt_stats.rtt());
+            .drain_acked_and_lost_packets(Some(now - self.rtt_stats.rtt()));
 
         self.congestion.lost_count += loss.lost_packets;
 
@@ -791,7 +792,7 @@ impl RecoveryOps for LegacyRecovery {
         self.set_loss_detection_timer(handshake_status, now);
 
         self.epochs[epoch]
-            .drain_acked_and_lost_packets(now - self.rtt_stats.rtt());
+            .drain_acked_and_lost_packets(Some(now - self.rtt_stats.rtt()));
 
         Ok(OnAckReceivedOutcome {
             lost_packets: loss.lost_packets,
@@ -1004,6 +1005,12 @@ impl RecoveryOps for LegacyRecovery {
 
     fn sent_packets_len(&self, epoch: Epoch) -> usize {
         self.epochs[epoch].sent_packets.len()
+    }
+
+    fn drain_acked_and_lost_packets(&mut self) {
+        for epoch in &mut self.epochs {
+            epoch.drain_acked_and_lost_packets(None);
+        }
     }
 
     #[cfg(test)]
